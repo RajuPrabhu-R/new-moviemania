@@ -1,0 +1,11 @@
+{
+  "appId": "com.moviemania.app",
+  "appName": "MovieMania",
+  "webDir": "dist",
+  "plugins": {
+    "StatusBar": {
+      "overlaysWebView": true,
+      "style": "DARK"
+    }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "rewrites": [
+    {
+      "source": "/tmdb-proxy/:match*",
+      "destination": "https://api.themoviedb.org/3/:match*"
+    },
+    {
+      "source": "/(.*)",
+      "destination": "/"
+    }
+  ]
+}
