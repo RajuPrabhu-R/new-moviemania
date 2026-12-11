@@ -1,7 +1,7 @@
-import React, { useEffect, useState, Suspense, lazy } from "react";
+import React, { useEffect, useState, Suspense, lazy, useMemo } from "react";
 import { Routes, Route } from "react-router-dom";
 import { Loader2 } from "lucide-react";
-import { BASE_URL, API_KEY } from "./api/tmdb";
+import { fetchMovies, tmdbFetch, runWithConcurrency } from "./api/tmdb";
 import { AuthProvider } from "./AuthContext.jsx";
 import { UserDataProvider } from "./UserDataContext.jsx";
 import { MY_PREFERENCE_LIST } from "./config/MypreferenceList.js";
@@ -39,20 +39,39 @@ const MyListView = lazy(() =>
 );
 
 const BLUR_SETTING_KEY = "moviemania_blur_settings";
-const HOME_CACHE_KEY = "moviemania_home_cache_v1";
-const HOME_CACHE_TTL = 10 * 60 * 1000; // 10 minutes
+const HOME_CACHE_KEY = "moviemania_home_cache_v2";
+const HOME_CACHE_FRESH_TTL = 10 * 60 * 1000; // 10 minutes
+const HOME_CACHE_STALE_TTL = 2 * 60 * 60 * 1000; // 2 hours SWR window
+const PRIORITY_CURATED_COUNT = 6;
 
-const fetchMovies = async (endpoint) => {
+const readHomeCache = () => {
   try {
-    const separator = endpoint.includes("?") ? "&" : "?";
-    const res = await fetch(
-      `${BASE_URL}${endpoint}${separator}api_key=${API_KEY}&include_adult=true`
-    );
-    if (!res.ok) return [];
-    const data = await res.json();
-    return data.results || [];
+    const raw =
+      localStorage.getItem(HOME_CACHE_KEY) ||
+      sessionStorage.getItem(HOME_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed?.timestamp || !parsed?.data) return null;
+    const age = Date.now() - parsed.timestamp;
+    if (age > HOME_CACHE_STALE_TTL) return null;
+    return {
+      data: parsed.data,
+      isFresh: age < HOME_CACHE_FRESH_TTL,
+    };
   } catch {
-    return [];
+    return null;
+  }
+};
+
+const writeHomeCache = (payload) => {
+  try {
+    const serialized = JSON.stringify({
+      timestamp: Date.now(),
+      data: payload,
+    });
+    localStorage.setItem(HOME_CACHE_KEY, serialized);
+  } catch {
+    // ignore storage quota errors
   }
 };
 
@@ -68,9 +87,23 @@ const PageFallbackLoader = () => (
   </div>
 );
 
+const fetchCuratedItem = async (item, signal) => {
+  try {
+    const json = await tmdbFetch(`/${item.type}/${item.id}`, {
+      signal,
+      ttl: 30 * 60 * 1000,
+    });
+    return json && json.id ? { ...json, media_type: item.type } : null;
+  } catch {
+    return null;
+  }
+};
+
 const App = () => {
-  const [isAppLoading, setIsAppLoading] = useState(true);
-  const [isAppLoaded, setIsAppLoaded] = useState(false);
+  const initialCache = useMemo(() => readHomeCache(), []);
+
+  const [isAppLoading, setIsAppLoading] = useState(!initialCache);
+  const [isAppLoaded, setIsAppLoaded] = useState(Boolean(initialCache));
   const [isMenuOpen, setIsMenuOpen] = useState(false);
 
   const [isBlurEnabled, setIsBlurEnabled] = useState(() => {
@@ -90,19 +123,23 @@ const App = () => {
     }
   }, [isBlurEnabled]);
 
-  const [trending, setTrending] = useState([]);
-  const [tv, setTv] = useState([]);
-  const [romance, setRomance] = useState([]);
-  const [animeMovies, setAnimeMovies] = useState([]);
-  const [topRated, setTopRated] = useState([]);
-  const [actionMovies, setActionMovies] = useState([]);
-  const [matureAnime, setMatureAnime] = useState([]);
-  const [curatedNew, setCuratedNew] = useState([]);
+  const [trending, setTrending] = useState(() => initialCache?.data?.trending || []);
+  const [tv, setTv] = useState(() => initialCache?.data?.tv || []);
+  const [romance, setRomance] = useState(() => initialCache?.data?.romance || []);
+  const [animeMovies, setAnimeMovies] = useState(() => initialCache?.data?.animeMovies || []);
+  const [topRated, setTopRated] = useState(() => initialCache?.data?.topRated || []);
+  const [actionMovies, setActionMovies] = useState(() => initialCache?.data?.actionMovies || []);
+  const [matureAnime, setMatureAnime] = useState(() => initialCache?.data?.matureAnime || []);
+  const [curatedNew, setCuratedNew] = useState(() => initialCache?.data?.curatedNew || []);
 
   useEffect(() => {
-    let cancelled = false;
+    // If cache is still fresh, skip background revalidation
+    if (initialCache?.isFresh) return;
 
-    const applyData = (payload) => {
+    const controller = new AbortController();
+    const hasWarmCache = Boolean(initialCache);
+
+    const applyCoreData = (payload) => {
       setTrending(payload.trending || []);
       setTv(payload.tv || []);
       setRomance(payload.romance || []);
@@ -110,61 +147,37 @@ const App = () => {
       setTopRated(payload.topRated || []);
       setActionMovies(payload.actionMovies || []);
       setMatureAnime(payload.matureAnime || []);
-      setCuratedNew(payload.curatedNew || []);
     };
 
     const loadData = async () => {
-      // Serve cached feed immediately if fresh
-      try {
-        const cachedRaw = sessionStorage.getItem(HOME_CACHE_KEY);
-        if (cachedRaw) {
-          const cached = JSON.parse(cachedRaw);
-          if (cached?.timestamp && Date.now() - cached.timestamp < HOME_CACHE_TTL) {
-            applyData(cached.data);
-            setIsAppLoading(false);
-            setIsAppLoaded(true);
-            return;
-          }
-        }
-      } catch {
-        // ignore cache parse errors
+      if (!hasWarmCache) {
+        setIsAppLoading(true);
       }
 
-      setIsAppLoading(true);
       try {
-        const corePromise = Promise.all([
-          fetchMovies("/discover/tv?with_genres=16&with_original_language=ja&sort_by=popularity.desc"),
-          fetchMovies("/discover/tv?with_genres=16&with_original_language=ja&sort_by=vote_count.desc"),
-          fetchMovies("/discover/tv?with_genres=16,10749&with_original_language=ja&sort_by=popularity.desc"),
-          fetchMovies("/discover/movie?with_genres=16&with_original_language=ja"),
-          fetchMovies("/discover/tv?with_genres=16&with_original_language=ja&sort_by=vote_average.desc&vote_count.gte=1000"),
-          fetchMovies("/discover/tv?with_genres=16,10759&with_original_language=ja"),
-          fetchMovies("/discover/tv?with_genres=16&sort_by=popularity.desc&certification_country=US&certification=TV-MA"),
+        const priorityList = MY_PREFERENCE_LIST.slice(0, PRIORITY_CURATED_COUNT);
+        const remainingList = MY_PREFERENCE_LIST.slice(PRIORITY_CURATED_COUNT);
+
+        // Phase 1: Core rows + top curated hero items in parallel
+        const [coreResults, priorityCurated] = await Promise.all([
+          Promise.all([
+            fetchMovies("/discover/tv?with_genres=16&with_original_language=ja&sort_by=popularity.desc", { signal: controller.signal }),
+            fetchMovies("/discover/tv?with_genres=16&with_original_language=ja&sort_by=vote_count.desc", { signal: controller.signal }),
+            fetchMovies("/discover/tv?with_genres=16,10749&with_original_language=ja&sort_by=popularity.desc", { signal: controller.signal }),
+            fetchMovies("/discover/movie?with_genres=16&with_original_language=ja", { signal: controller.signal }),
+            fetchMovies("/discover/tv?with_genres=16&with_original_language=ja&sort_by=vote_average.desc&vote_count.gte=1000", { signal: controller.signal }),
+            fetchMovies("/discover/tv?with_genres=16,10759&with_original_language=ja", { signal: controller.signal }),
+            fetchMovies("/discover/tv?with_genres=16&sort_by=popularity.desc&certification_country=US&certification=TV-MA", { signal: controller.signal }),
+          ]),
+          runWithConcurrency(
+            priorityList.map((item) => () => fetchCuratedItem(item, controller.signal)),
+            6
+          ).then((items) => items.filter(Boolean)),
         ]);
 
-        const curatedPromise = Promise.allSettled(
-          MY_PREFERENCE_LIST.map(async (item) => {
-            const res = await fetch(
-              `${BASE_URL}/${item.type}/${item.id}?api_key=${API_KEY}&include_adult=true`
-            );
-            if (!res.ok) return null;
-            const json = await res.json();
-            return json && json.id ? { ...json, media_type: item.type } : null;
-          })
-        ).then((settled) =>
-          settled
-            .filter((r) => r.status === "fulfilled" && r.value)
-            .map((r) => r.value)
-        );
+        if (controller.signal.aborted) return;
 
-        const [coreResults, curatedResults] = await Promise.all([
-          corePromise,
-          curatedPromise,
-        ]);
-
-        if (cancelled) return;
-
-        const payload = {
+        const corePayload = {
           trending: coreResults[0],
           tv: coreResults[1],
           romance: coreResults[2],
@@ -172,23 +185,39 @@ const App = () => {
           topRated: coreResults[4],
           actionMovies: coreResults[5],
           matureAnime: coreResults[6],
-          curatedNew: curatedResults,
         };
 
-        applyData(payload);
-
-        try {
-          sessionStorage.setItem(
-            HOME_CACHE_KEY,
-            JSON.stringify({ timestamp: Date.now(), data: payload })
-          );
-        } catch {
-          // ignore quota errors
+        applyCoreData(corePayload);
+        if (priorityCurated.length > 0 || !hasWarmCache) {
+          setCuratedNew(priorityCurated);
         }
+
+        // Unblock the UI & preloader right after Phase 1 completes
+        setIsAppLoading(false);
+        setIsAppLoaded(true);
+
+        // Phase 2: Stream remaining curated items with bounded concurrency
+        const remainingCurated = remainingList.length
+          ? await runWithConcurrency(
+              remainingList.map((item) => () => fetchCuratedItem(item, controller.signal)),
+              6
+            ).then((items) => items.filter(Boolean))
+          : [];
+
+        if (controller.signal.aborted) return;
+
+        const fullCurated = [...priorityCurated, ...remainingCurated];
+        setCuratedNew(fullCurated);
+
+        writeHomeCache({
+          ...corePayload,
+          curatedNew: fullCurated,
+        });
       } catch (err) {
-        console.error("Failed to load home data:", err);
-      } finally {
-        if (!cancelled) {
+        if (err?.name !== "AbortError") {
+          console.error("Failed to load home data:", err);
+        }
+        if (!controller.signal.aborted) {
           setIsAppLoading(false);
           setIsAppLoaded(true);
         }
@@ -197,25 +226,58 @@ const App = () => {
 
     loadData();
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, []);
+  }, [initialCache]);
 
-  const homeProps = {
-    trending,
-    tv,
-    romance,
-    animeMovies,
-    topRated,
-    actionMovies,
-    matureAnime,
-    curatedNew,
-    isMenuOpen,
-    setIsMenuOpen,
-    isInitialLoading: isAppLoading,
-    isBlurEnabled,
-    setIsBlurEnabled,
-  };
+  // Preload high-frequency route chunks during browser idle time
+  useEffect(() => {
+    if (!isAppLoaded) return;
+
+    const preloadChunks = () => {
+      import("./components/MovieDetailsWrapper.jsx");
+      import("./components/SearchWrapper.jsx");
+      import("./components/PlayerScreenWrapper.jsx");
+    };
+
+    if (typeof window !== "undefined" && "requestIdleCallback" in window) {
+      const id = window.requestIdleCallback(preloadChunks, { timeout: 2500 });
+      return () => window.cancelIdleCallback(id);
+    }
+    const timer = setTimeout(preloadChunks, 1200);
+    return () => clearTimeout(timer);
+  }, [isAppLoaded]);
+
+  const homeProps = useMemo(
+    () => ({
+      trending,
+      tv,
+      romance,
+      animeMovies,
+      topRated,
+      actionMovies,
+      matureAnime,
+      curatedNew,
+      isMenuOpen,
+      setIsMenuOpen,
+      isInitialLoading: isAppLoading,
+      isBlurEnabled,
+      setIsBlurEnabled,
+    }),
+    [
+      trending,
+      tv,
+      romance,
+      animeMovies,
+      topRated,
+      actionMovies,
+      matureAnime,
+      curatedNew,
+      isMenuOpen,
+      isAppLoading,
+      isBlurEnabled,
+    ]
+  );
 
   return (
     <main className="min-h-screen text-[#9ca3af] selection:bg-pink-600 selection:text-white bg-[#050507] animate-fade-in">
@@ -225,7 +287,7 @@ const App = () => {
             <SmoothScrollProvider>
               <MagneticCursor />
               <ScrollProgressBar />
-              <Preloader isLoaded={isAppLoaded} />
+              <Preloader isLoaded={isAppLoaded} skipOnWarmStart={Boolean(initialCache)} />
               <ScrollToTopButton />
 
               <Suspense fallback={<PageFallbackLoader />}>

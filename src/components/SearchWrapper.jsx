@@ -4,11 +4,37 @@ import { Loader2, Search as SearchIcon, X, TrendingUp, Star } from "lucide-react
 import { MovieCard } from "./MovieCards.jsx";
 import { TopNavBar, MobileMenu, NoResultsFound } from "./AppComponents.jsx";
 import InfiniteScrollTrigger from "./InfiniteScrollTrigger.jsx";
-import { BASE_URL, API_KEY } from "../api/tmdb";
+import { MovieCardSkeleton } from "../HeroAndMovieCardSkeletons/MovieCardSkeleton.jsx";
+import { tmdbFetch, prefetchMediaDetails } from "../api/tmdb";
 import { createSlug } from "../utils/helpers";
 import gsap from "gsap";
 
 const ANIMATION_GENRE_ID = 16;
+
+const filterAnimatedResults = (items, type) =>
+  (items || []).filter((item) => {
+    const itemType =
+      item.media_type ||
+      (type === "movie" ? "movie" : type === "tv" ? "tv" : null);
+    const isMovieOrTv = itemType === "movie" || itemType === "tv";
+    const hasPoster = Boolean(item.poster_path);
+    const isAnimated =
+      item.genre_ids && item.genre_ids.includes(ANIMATION_GENRE_ID);
+    return isMovieOrTv && hasPoster && isAnimated;
+  });
+
+const mergeUnique = (prev, next) => {
+  const seen = new Set(prev.map((m) => `${m.id}-${m.media_type || (m.title ? "movie" : "tv")}`));
+  const additions = [];
+  for (const item of next) {
+    const key = `${item.id}-${item.media_type || (item.title ? "movie" : "tv")}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      additions.push(item);
+    }
+  }
+  return [...prev, ...additions];
+};
 
 const SearchWrapper = ({
   isMenuOpen,
@@ -50,14 +76,14 @@ const SearchWrapper = ({
         gsap.fromTo(
           searchBoxRef.current,
           { opacity: 0, y: -16, scale: 0.985 },
-          { opacity: 1, y: 0, scale: 1, duration: 0.5, ease: "power3.out", clearProps: "transform" }
+          { opacity: 1, y: 0, scale: 1, duration: 0.45, ease: "power3.out", clearProps: "transform" }
         );
       }
     });
     return () => ctx.revert();
   }, []);
 
-  // Live Search Suggestions (Debounced + AbortController)
+  // Live Search Suggestions (Debounced + Cached + AbortController)
   useEffect(() => {
     if (searchTerm.trim().length < 2 || searchTerm.trim() === query) {
       setSuggestions([]);
@@ -71,28 +97,16 @@ const SearchWrapper = ({
       setShowSuggestions(true);
       try {
         const endpoint = type === "all" || type === "multi" ? "multi" : type;
-        const res = await fetch(
-          `${BASE_URL}/search/${endpoint}?query=${encodeURIComponent(
+        const data = await tmdbFetch(
+          `/search/${endpoint}?query=${encodeURIComponent(
             searchTerm.trim()
-          )}&api_key=${API_KEY}&include_adult=true&language=en-US&page=1`,
+          )}&language=en-US&page=1`,
           { signal: controller.signal }
         );
-        const data = await res.json();
 
-        const filtered = (data.results || [])
-          .filter((item) => {
-            const itemType =
-              item.media_type ||
-              (type === "movie" ? "movie" : type === "tv" ? "tv" : null);
-            const isMovieOrTv = itemType === "movie" || itemType === "tv";
-            const hasPoster = Boolean(item.poster_path);
-            const isAnimated =
-              item.genre_ids && item.genre_ids.includes(ANIMATION_GENRE_ID);
-            return isMovieOrTv && hasPoster && isAnimated;
-          })
-          .slice(0, 5);
-
-        setSuggestions(filtered);
+        if (!controller.signal.aborted) {
+          setSuggestions(filterAnimatedResults(data?.results, type).slice(0, 5));
+        }
       } catch (err) {
         if (err.name !== "AbortError") {
           console.error("Suggestions error:", err);
@@ -102,7 +116,7 @@ const SearchWrapper = ({
           setIsSuggesting(false);
         }
       }
-    }, 320);
+    }, 260);
 
     return () => {
       clearTimeout(timer);
@@ -167,20 +181,21 @@ const SearchWrapper = ({
     const fetchTrendingAnimation = async () => {
       setIsTrendingLoading(true);
       try {
-        const [moviesRes, tvRes] = await Promise.all([
-          fetch(
-            `${BASE_URL}/discover/movie?api_key=${API_KEY}&with_genres=${ANIMATION_GENRE_ID}&sort_by=popularity.desc&page=1`,
-            { signal: controller.signal }
-          ),
-          fetch(
-            `${BASE_URL}/discover/tv?api_key=${API_KEY}&with_genres=${ANIMATION_GENRE_ID}&sort_by=popularity.desc&page=1`,
-            { signal: controller.signal }
-          ),
+        const [moviesData, tvData] = await Promise.all([
+          tmdbFetch(`/discover/movie?with_genres=${ANIMATION_GENRE_ID}&sort_by=popularity.desc&page=1`, {
+            signal: controller.signal,
+          }),
+          tmdbFetch(`/discover/tv?with_genres=${ANIMATION_GENRE_ID}&sort_by=popularity.desc&page=1`, {
+            signal: controller.signal,
+          }),
         ]);
 
-        const [moviesData, tvData] = await Promise.all([moviesRes.json(), tvRes.json()]);
+        if (controller.signal.aborted) return;
 
-        const combined = [...(moviesData.results || []), ...(tvData.results || [])]
+        const combined = [
+          ...(moviesData?.results || []).map((m) => ({ ...m, media_type: "movie" })),
+          ...(tvData?.results || []).map((t) => ({ ...t, media_type: "tv" })),
+        ]
           .filter((item) => item.poster_path)
           .sort((a, b) => b.popularity - a.popularity)
           .slice(0, 18);
@@ -217,29 +232,19 @@ const SearchWrapper = ({
 
       try {
         const endpoint = type === "all" || type === "multi" ? "multi" : type;
-        const res = await fetch(
-          `${BASE_URL}/search/${endpoint}?query=${encodeURIComponent(
-            query
-          )}&api_key=${API_KEY}&include_adult=true&language=en-US&page=${page}`,
+        const data = await tmdbFetch(
+          `/search/${endpoint}?query=${encodeURIComponent(query)}&language=en-US&page=${page}`,
           { signal: controller.signal }
         );
-        const data = await res.json();
 
-        const filteredResults = (data.results || []).filter((item) => {
-          const itemType =
-            item.media_type ||
-            (type === "movie" ? "movie" : type === "tv" ? "tv" : null);
-          const isMovieOrTv = itemType === "movie" || itemType === "tv";
-          const hasPoster = Boolean(item.poster_path);
-          const isAnimated =
-            item.genre_ids && item.genre_ids.includes(ANIMATION_GENRE_ID);
-          return isMovieOrTv && hasPoster && isAnimated;
-        });
+        if (controller.signal.aborted) return;
+
+        const filteredResults = filterAnimatedResults(data?.results, type);
 
         setResults((prev) =>
-          page === 1 ? filteredResults : [...prev, ...filteredResults]
+          page === 1 ? filteredResults : mergeUnique(prev, filteredResults)
         );
-        setTotalPages(data.total_pages || 1);
+        setTotalPages(data?.total_pages || 1);
       } catch (error) {
         if (error.name !== "AbortError") {
           console.error("Search error:", error);
@@ -256,11 +261,11 @@ const SearchWrapper = ({
     return () => controller.abort();
   }, [query, type, page]);
 
-  const handleLoadMore = () => {
+  const handleLoadMore = useCallback(() => {
     if (!isLoading && !isFetchingMore && page < totalPages) {
       setPage((prevPage) => prevPage + 1);
     }
-  };
+  }, [isLoading, isFetchingMore, page, totalPages]);
 
   return (
     <div className="bg-[#050507] min-h-screen text-white animate-fade-in pb-24 lg:ml-20">
@@ -339,11 +344,13 @@ const SearchWrapper = ({
                   {suggestions.map((movie) => {
                     const title = movie.title || movie.name;
                     const year = (movie.release_date || movie.first_air_date || "").split("-")[0];
-                    const typeText = movie.media_type === "tv" ? "Series" : "Movie";
+                    const mediaType = movie.media_type || (movie.title ? "movie" : "tv");
+                    const typeText = mediaType === "tv" ? "Series" : "Movie";
 
                     return (
                       <div
                         key={movie.id}
+                        onMouseEnter={() => prefetchMediaDetails(mediaType, movie.id)}
                         onClick={() => handleSuggestionClick(movie)}
                         className="flex items-center gap-4 px-6 py-3 hover:bg-white/[0.06] cursor-pointer border-b border-white/[0.02] last:border-0 transition-colors group"
                       >
@@ -393,9 +400,10 @@ const SearchWrapper = ({
         </div>
 
         {isLoading ? (
-          <div className="flex flex-col items-center justify-center py-20">
-            <Loader2 size={40} className="animate-spin text-pink-600 mb-4" />
-            <p className="text-gray-500 text-sm font-medium">Searching animation database...</p>
+          <div className="grid grid-cols-3 sm:grid-cols-4 lg:grid-cols-5 xl:grid-cols-5 gap-x-3 gap-y-6">
+            {Array.from({ length: 10 }).map((_, idx) => (
+              <MovieCardSkeleton key={`search-skel-${idx}`} />
+            ))}
           </div>
         ) : !query ? (
           <div className="animate-fade-in-up">
@@ -405,8 +413,10 @@ const SearchWrapper = ({
             </div>
 
             {isTrendingLoading ? (
-              <div className="flex justify-center py-10">
-                <Loader2 size={30} className="animate-spin text-gray-600" />
+              <div className="grid grid-cols-3 sm:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-x-3 gap-y-6">
+                {Array.from({ length: 12 }).map((_, idx) => (
+                  <MovieCardSkeleton key={`trend-skel-${idx}`} />
+                ))}
               </div>
             ) : (
               <div className="grid grid-cols-3 sm:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-x-3 gap-y-6">

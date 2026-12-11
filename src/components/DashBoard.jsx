@@ -119,7 +119,7 @@ const MultiDeviceIllustration = () => (
 
 const Profile = ({ isMenuOpen, setIsMenuOpen, isBlurEnabled, setIsBlurEnabled }) => {
   const navigate = useNavigate();
-  const { currentUser, logout } = useAuth();
+  const { currentUser, logout, loading: authLoading } = useAuth();
 
   const {
     myList,
@@ -158,6 +158,14 @@ const Profile = ({ isMenuOpen, setIsMenuOpen, isBlurEnabled, setIsBlurEnabled })
       console.error("Failed to log out", error);
     }
   };
+
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-[#070709] text-white flex items-center justify-center lg:ml-20">
+        <Loader2 size={36} className="animate-spin text-pink-500" />
+      </div>
+    );
+  }
 
   if (!currentUser) {
     return (

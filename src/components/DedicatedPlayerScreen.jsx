@@ -25,15 +25,17 @@ import { CUSTOM_EMBED_LINKS } from "../data/customEmbedLinks";
 import { CUSTOM_EMBED_LINKS_2 } from "../data/customEmbedLinks2";
 import { CUSTOM_EPISODE_RANGES } from "../data/customEpisodeRanges";
 import RelatedContent from "./RelatedContent";
-import { API_KEY, BASE_URL } from "../api/tmdb";
+import {
+  fetchSeasonEpisodes,
+  prefetchSeasonEpisodes,
+  formatSeasonEpisodes,
+} from "../api/tmdb";
 import AutoPlayOverlay from "./AutoPlayOverlay";
 import { useUserData } from "../UserDataContext";
 import { createSlug } from "../utils/helpers";
 
 const JELLYFIN_HOST = import.meta.env.VITE_JELLYFIN_HOST;
 const JELLYFIN_API_KEY = "996a15ff072343d7aaf057bbcfa6bea2";
-
-const SHOWS_REQUIRING_EPISODE_MERGE = [17572, 17463, 1877];
 
 // ===================================================================
 // 1. EPISODES LIST
@@ -55,20 +57,19 @@ const EpisodesList = ({
   const [error, setError] = useState(null);
   const activeEpisodeRef = useRef(null);
   const episodesWrapperRef = useRef(null);
+  const lastAnimatedSeasonRef = useRef(null);
 
   const fetchEpisodes = useCallback(
-    async (seasonNumber) => {
+    async (seasonNumber, signal) => {
       if (!tvId || seasonNumber === undefined || seasonNumber === null) return;
 
       setLoadingEpisodes(true);
       setError(null);
       try {
-        const res = await fetch(
-          `${BASE_URL}/tv/${tvId}/season/${seasonNumber}?api_key=${API_KEY}`
-        );
-        const data = await res.json();
+        const data = await fetchSeasonEpisodes(tvId, seasonNumber, { signal });
+        if (signal?.aborted) return;
 
-        if (data.success === false) {
+        if (!data || data.success === false) {
           setError("Failed to load episodes for this season.");
           setEpisodes([]);
           const currentSeasonData =
@@ -77,53 +78,33 @@ const EpisodesList = ({
           return;
         }
 
-        const rawEpisodes = data.episodes || [];
+        const formattedEpisodes = formatSeasonEpisodes(tvId, data.episodes || []);
+        setEpisodes(formattedEpisodes);
+        onSeasonSelect({ ...data, episodes: formattedEpisodes });
 
-        if (SHOWS_REQUIRING_EPISODE_MERGE.includes(Number(tvId))) {
-          const combinedEpisodes = [];
-          for (let i = 0; i < rawEpisodes.length; i += 2) {
-            const ep1 = rawEpisodes[i];
-            const ep2 = rawEpisodes[i + 1];
-            if (!ep2) {
-              combinedEpisodes.push({
-                ...ep1,
-                combined_episode_number: Math.floor(i / 2) + 1,
-              });
-              continue;
-            }
-            combinedEpisodes.push({
-              ...ep1,
-              id: `${ep1.id}-${ep2.id}`,
-              combined_episode_number: Math.floor(i / 2) + 1,
-              name: `${ep1.name} / ${ep2.name}`,
-              runtime: (ep1.runtime || 11) + (ep2.runtime || 11),
-              overview: ep1.overview || ep2.overview,
-              segments: [ep1, ep2],
-            });
-          }
-          setEpisodes(combinedEpisodes);
-          onSeasonSelect({ ...data, episodes: combinedEpisodes });
-        } else {
-          const standardEpisodes = rawEpisodes.map((ep) => ({
-            ...ep,
-            combined_episode_number: ep.episode_number,
-          }));
-          setEpisodes(standardEpisodes);
-          onSeasonSelect({ ...data, episodes: standardEpisodes });
+        // Prefetch next season silently
+        const idx = seasons.findIndex((s) => s.season_number === seasonNumber);
+        if (idx !== -1 && idx + 1 < seasons.length) {
+          prefetchSeasonEpisodes(tvId, seasons[idx + 1].season_number);
         }
       } catch (err) {
-        setError("Error fetching episodes.", err);
+        if (err?.name !== "AbortError") {
+          setError("Error fetching episodes.");
+        }
       } finally {
-        setLoadingEpisodes(false);
+        if (!signal?.aborted) {
+          setLoadingEpisodes(false);
+        }
       }
     },
     [tvId, seasons, onSeasonSelect]
   );
 
   useEffect(() => {
-    if (selectedSeason) {
-      fetchEpisodes(selectedSeason.season_number);
-    }
+    if (!selectedSeason) return;
+    const controller = new AbortController();
+    fetchEpisodes(selectedSeason.season_number, controller.signal);
+    return () => controller.abort();
   }, [selectedSeason, fetchEpisodes]);
 
   useEffect(() => {
@@ -144,17 +125,25 @@ const EpisodesList = ({
     return matchesName || matchesNumber;
   });
 
+  // Animate list once when a season loads, never on filter keystrokes
   useEffect(() => {
-    if (!loadingEpisodes && filteredEpisodes.length > 0 && episodesWrapperRef.current) {
+    const seasonNum = selectedSeason?.season_number;
+    if (
+      !loadingEpisodes &&
+      episodes.length > 0 &&
+      episodesWrapperRef.current &&
+      lastAnimatedSeasonRef.current !== seasonNum
+    ) {
+      lastAnimatedSeasonRef.current = seasonNum;
       const ctx = gsap.context(() => {
         gsap.fromTo(
           episodesWrapperRef.current.children,
-          { opacity: 0, y: 14 },
+          { opacity: 0, y: 12 },
           {
             opacity: 1,
             y: 0,
-            stagger: 0.03,
-            duration: 0.35,
+            stagger: 0.025,
+            duration: 0.3,
             ease: "power2.out",
             clearProps: "all",
           }
@@ -162,7 +151,7 @@ const EpisodesList = ({
       });
       return () => ctx.revert();
     }
-  }, [loadingEpisodes, filteredEpisodes.length]);
+  }, [loadingEpisodes, episodes.length, selectedSeason?.season_number]);
 
   return (
     <div className="w-full">
@@ -333,6 +322,9 @@ const PlayerScreenInner = ({ movie, isTV, isBlurEnabled, setIsBlurEnabled, recom
   const videoContainerRef = useRef(null);
   const sidebarInnerRef = useRef(null);
   const landscapeTimerRef = useRef(null);
+  const jellyfinSeriesCacheRef = useRef(new Map());
+  const jellyfinSeasonCacheRef = useRef(new Map());
+  const nextCountdownRef = useRef(null);
 
   const releaseYear = (movie?.release_date || movie?.first_air_date || "").slice(0, 4);
 
@@ -437,6 +429,7 @@ const PlayerScreenInner = ({ movie, isTV, isBlurEnabled, setIsBlurEnabled, recom
 
   useEffect(() => {
     isTransitioningRef.current = false;
+    nextCountdownRef.current = null;
     setIsAutoPlayCanceled(false);
     setNextCountdown(null);
 
@@ -456,6 +449,8 @@ const PlayerScreenInner = ({ movie, isTV, isBlurEnabled, setIsBlurEnabled, recom
   useEffect(() => {
     if (!JELLYFIN_HOST || !JELLYFIN_API_KEY || !movie.id) return;
 
+    const controller = new AbortController();
+
     const fetchJellyfinMedia = async () => {
       setIsSearching(true);
       try {
@@ -469,58 +464,73 @@ const PlayerScreenInner = ({ movie, isTV, isBlurEnabled, setIsBlurEnabled, recom
         const searchQuery = encodeURIComponent(movie.name || movie.title);
 
         if (isTV) {
-          const seriesRes = await fetch(
-            `${JELLYFIN_HOST}/Items?IncludeItemTypes=Series&searchTerm=${searchQuery}`,
-            { method: "GET", headers }
-          );
-
-          if (!seriesRes.ok) throw new Error("Jellyfin Error");
-          const seriesData = await seriesRes.json();
-
-          if (seriesData.Items && seriesData.Items.length > 0) {
-            const seriesId = seriesData.Items[0].Id;
-
-            const epRes = await fetch(
-              `${JELLYFIN_HOST}/Shows/${seriesId}/Episodes?Season=${playingEpisode.season_number}`,
-              { method: "GET", headers }
+          let seriesId = jellyfinSeriesCacheRef.current.get(movie.id);
+          if (seriesId === undefined) {
+            const seriesRes = await fetch(
+              `${JELLYFIN_HOST}/Items?IncludeItemTypes=Series&searchTerm=${searchQuery}`,
+              { method: "GET", headers, signal: controller.signal }
             );
-            const epData = await epRes.json();
+            if (!seriesRes.ok) throw new Error("Jellyfin Error");
+            const seriesData = await seriesRes.json();
+            seriesId = seriesData.Items?.[0]?.Id || null;
+            jellyfinSeriesCacheRef.current.set(movie.id, seriesId);
+          }
 
-            const correctEpisode = epData.Items.find(
+          if (seriesId) {
+            const seasonCacheKey = `${seriesId}:${playingEpisode.season_number}`;
+            let epItems = jellyfinSeasonCacheRef.current.get(seasonCacheKey);
+            if (!epItems) {
+              const epRes = await fetch(
+                `${JELLYFIN_HOST}/Shows/${seriesId}/Episodes?Season=${playingEpisode.season_number}`,
+                { method: "GET", headers, signal: controller.signal }
+              );
+              const epData = await epRes.json();
+              epItems = epData.Items || [];
+              jellyfinSeasonCacheRef.current.set(seasonCacheKey, epItems);
+            }
+
+            const correctEpisode = epItems.find(
               (ep) => ep.IndexNumber === playingEpisode.episode_number
             );
-
             if (correctEpisode) {
               finalId = correctEpisode.Id;
             }
           }
         } else {
-          const movieRes = await fetch(
-            `${JELLYFIN_HOST}/Items?IncludeItemTypes=Movie&searchTerm=${searchQuery}`,
-            { method: "GET", headers }
-          );
-          const movieData = await movieRes.json();
-          if (movieData.Items && movieData.Items.length > 0) {
-            finalId = movieData.Items[0].Id;
+          let movieId = jellyfinSeriesCacheRef.current.get(`movie:${movie.id}`);
+          if (movieId === undefined) {
+            const movieRes = await fetch(
+              `${JELLYFIN_HOST}/Items?IncludeItemTypes=Movie&searchTerm=${searchQuery}`,
+              { method: "GET", headers, signal: controller.signal }
+            );
+            const movieData = await movieRes.json();
+            movieId = movieData.Items?.[0]?.Id || null;
+            jellyfinSeriesCacheRef.current.set(`movie:${movie.id}`, movieId);
           }
+          finalId = movieId;
         }
 
-        if (finalId) {
+        if (!controller.signal.aborted) {
           setJellyfinSource(
-            `${JELLYFIN_HOST}/Videos/${finalId}/stream.mp4?Static=true&api_key=${JELLYFIN_API_KEY}`
+            finalId
+              ? `${JELLYFIN_HOST}/Videos/${finalId}/stream.mp4?Static=true&api_key=${JELLYFIN_API_KEY}`
+              : null
           );
-        } else {
-          setJellyfinSource(null);
         }
       } catch (err) {
-        console.warn("Jellyfin unreachable or Unauthorized:", err);
-        setJellyfinSource(null);
+        if (err?.name !== "AbortError") {
+          console.warn("Jellyfin unreachable or Unauthorized:", err);
+          setJellyfinSource(null);
+        }
       } finally {
-        setIsSearching(false);
+        if (!controller.signal.aborted) {
+          setIsSearching(false);
+        }
       }
     };
     fetchJellyfinMedia();
-  }, [movie.id, movie.name, movie.title, isTV, playingEpisode]);
+    return () => controller.abort();
+  }, [movie.id, movie.name, movie.title, isTV, playingEpisode.season_number, playingEpisode.episode_number]);
 
   const updatePlayingEpisode = useCallback(
     (season, episode) => {
@@ -981,7 +991,10 @@ const PlayerScreenInner = ({ movie, isTV, isBlurEnabled, setIsBlurEnabled, recom
                     !nextEpisode ||
                     isTransitioningRef.current
                   ) {
-                    if (nextCountdown !== null) setNextCountdown(null);
+                    if (nextCountdownRef.current !== null) {
+                      nextCountdownRef.current = null;
+                      setNextCountdown(null);
+                    }
                     return;
                   }
 
@@ -990,17 +1003,26 @@ const PlayerScreenInner = ({ movie, isTV, isBlurEnabled, setIsBlurEnabled, recom
                   const timeLeft = duration - currentTime;
 
                   if (isAutoPlayCanceled) {
-                    if (nextCountdown !== null) setNextCountdown(null);
+                    if (nextCountdownRef.current !== null) {
+                      nextCountdownRef.current = null;
+                      setNextCountdown(null);
+                    }
                     return;
                   }
 
                   if (duration > 0 && timeLeft <= 12 && timeLeft > 0.5) {
-                    setNextCountdown(Math.ceil(timeLeft));
-                  } else if (timeLeft > 12 && nextCountdown !== null) {
+                    const nextSec = Math.ceil(timeLeft);
+                    if (nextCountdownRef.current !== nextSec) {
+                      nextCountdownRef.current = nextSec;
+                      setNextCountdown(nextSec);
+                    }
+                  } else if (timeLeft > 12 && nextCountdownRef.current !== null) {
+                    nextCountdownRef.current = null;
                     setNextCountdown(null);
                   }
 
                   if (duration > 0 && timeLeft <= 0.5) {
+                    nextCountdownRef.current = null;
                     setNextCountdown(null);
                     handleNextEpisode();
                   }
@@ -1026,9 +1048,11 @@ const PlayerScreenInner = ({ movie, isTV, isBlurEnabled, setIsBlurEnabled, recom
               countdown={nextCountdown}
               onCancel={() => {
                 setIsAutoPlayCanceled(true);
+                nextCountdownRef.current = null;
                 setNextCountdown(null);
               }}
               onPlayNow={() => {
+                nextCountdownRef.current = null;
                 setNextCountdown(null);
                 handleNextEpisode();
               }}

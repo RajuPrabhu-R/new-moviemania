@@ -5,7 +5,9 @@ export const MagneticCursor = () => {
   const { pathname } = useLocation();
   const ringRef = useRef(null);
   const dotRef = useRef(null);
-  const [cursorMode, setCursorMode] = useState("default"); // default | pointer | view | play
+  const modeRef = useRef("default");
+  const visibleRef = useRef(false);
+  const [cursorMode, setCursorMode] = useState("default");
   const [isVisible, setIsVisible] = useState(false);
 
   const isPlayerRoute = pathname.startsWith("/watch/");
@@ -22,16 +24,29 @@ export const MagneticCursor = () => {
     let mouseY = -100;
     let ringX = -100;
     let ringY = -100;
-    let visible = false;
+
+    const setModeIfChanged = (nextMode) => {
+      if (modeRef.current !== nextMode) {
+        modeRef.current = nextMode;
+        setCursorMode(nextMode);
+      }
+    };
+
+    const setVisibleIfChanged = (nextVisible) => {
+      if (visibleRef.current !== nextVisible) {
+        visibleRef.current = nextVisible;
+        setIsVisible(nextVisible);
+      }
+    };
 
     const onMouseMove = (e) => {
       mouseX = e.clientX;
       mouseY = e.clientY;
-      if (!visible) {
-        visible = true;
+
+      if (!visibleRef.current) {
         ringX = mouseX;
         ringY = mouseY;
-        setIsVisible(true);
+        setVisibleIfChanged(true);
       }
 
       if (dotRef.current) {
@@ -41,33 +56,35 @@ export const MagneticCursor = () => {
       const target = e.target;
       if (target && typeof target.closest === "function") {
         if (target.closest("iframe, video")) {
-          setIsVisible(false);
-          visible = false;
+          setVisibleIfChanged(false);
           return;
         }
         const customEl = target.closest("[data-cursor]");
         if (customEl) {
-          setCursorMode(customEl.getAttribute("data-cursor") || "pointer");
+          setModeIfChanged(customEl.getAttribute("data-cursor") || "pointer");
           return;
         }
         if (target.closest("a, button, [role='button'], input, select")) {
-          setCursorMode("pointer");
+          setModeIfChanged("pointer");
           return;
         }
       }
-      setCursorMode("default");
+      setModeIfChanged("default");
     };
 
     const onMouseLeave = () => {
-      visible = false;
-      setIsVisible(false);
+      setVisibleIfChanged(false);
     };
 
     const loop = () => {
-      ringX += (mouseX - ringX) * 0.16;
-      ringY += (mouseY - ringY) * 0.16;
-      if (ringRef.current) {
-        ringRef.current.style.transform = `translate3d(${ringX}px, ${ringY}px, 0) translate(-50%, -50%)`;
+      const dx = mouseX - ringX;
+      const dy = mouseY - ringY;
+      if (Math.abs(dx) > 0.08 || Math.abs(dy) > 0.08) {
+        ringX += dx * 0.18;
+        ringY += dy * 0.18;
+        if (ringRef.current) {
+          ringRef.current.style.transform = `translate3d(${ringX}px, ${ringY}px, 0) translate(-50%, -50%)`;
+        }
       }
       rafId = requestAnimationFrame(loop);
     };
@@ -128,26 +145,56 @@ export const MagneticCursor = () => {
 export const ScrollProgressBar = () => {
   const { pathname } = useLocation();
   const barRef = useRef(null);
+  const docHeightRef = useRef(0);
 
   const isOverlay = pathname.startsWith("/watch/") || pathname.startsWith("/movie/");
 
   useEffect(() => {
     if (isOverlay) return;
 
-    const updateProgress = () => {
-      if (!barRef.current) return;
-      const docHeight =
+    let rafPending = false;
+
+    const measure = () => {
+      docHeightRef.current =
         document.documentElement.scrollHeight - window.innerHeight;
-      const progress = docHeight > 0 ? Math.min(1, Math.max(0, window.scrollY / docHeight)) : 0;
+    };
+
+    const updateProgress = () => {
+      rafPending = false;
+      if (!barRef.current) return;
+      const docHeight = docHeightRef.current;
+      const progress =
+        docHeight > 0 ? Math.min(1, Math.max(0, window.scrollY / docHeight)) : 0;
       barRef.current.style.transform = `scaleX(${progress})`;
     };
 
+    const onScroll = () => {
+      if (!rafPending) {
+        rafPending = true;
+        requestAnimationFrame(updateProgress);
+      }
+    };
+
+    const onResize = () => {
+      measure();
+      onScroll();
+    };
+
+    measure();
     updateProgress();
-    window.addEventListener("scroll", updateProgress, { passive: true });
-    window.addEventListener("resize", updateProgress, { passive: true });
+
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(onResize)
+        : null;
+    ro?.observe(document.documentElement);
+
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onResize, { passive: true });
     return () => {
-      window.removeEventListener("scroll", updateProgress);
-      window.removeEventListener("resize", updateProgress);
+      ro?.disconnect();
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onResize);
     };
   }, [isOverlay, pathname]);
 

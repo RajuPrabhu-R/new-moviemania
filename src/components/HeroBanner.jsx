@@ -5,7 +5,7 @@ import { useSwipeable } from "react-swipeable";
 import gsap from "gsap";
 import { ScrollTrigger } from "gsap/ScrollTrigger";
 import { HeroBannerSkeleton } from "../HeroAndMovieCardSkeletons/HeroBannerSkeleton.jsx";
-import { BASE_URL, API_KEY } from "../api/tmdb";
+import { fetchMediaDetails, prefetchMediaDetails, preloadImage } from "../api/tmdb";
 import { createSlug } from "../utils/helpers";
 
 gsap.registerPlugin(ScrollTrigger);
@@ -27,7 +27,9 @@ export const HeroBanner = ({ heroMovies, isLoading }) => {
     () => (heroMovies || []).filter((m) => m?.backdrop_path).slice(0, 10),
     [heroMovies]
   );
-  const heroMovie = moviesToDisplay[heroIndex];
+
+  const safeIndex = moviesToDisplay.length > 0 ? heroIndex % moviesToDisplay.length : 0;
+  const heroMovie = moviesToDisplay[safeIndex];
 
   // Scroll-linked subtle vertical parallax on the hero backdrop
   useEffect(() => {
@@ -47,58 +49,81 @@ export const HeroBanner = ({ heroMovies, isLoading }) => {
     return () => ctx.revert();
   }, [moviesToDisplay.length]);
 
-  const fetchMeta = useCallback(async (id, type) => {
-    if (!id || !type) return;
-
-    if (metaCache.current[id]) {
-      setLogoPath(metaCache.current[id].logo);
-      setGenres(metaCache.current[id].genres);
-      setIsLogoLoading(false);
-      return;
-    }
-
-    setIsLogoLoading(true);
-    setLogoPath(null);
-    setGenres([]);
-
-    try {
-      const [imgRes, detailRes] = await Promise.all([
-        fetch(`${BASE_URL}/${type}/${id}/images?api_key=${API_KEY}`),
-        fetch(`${BASE_URL}/${type}/${id}?api_key=${API_KEY}`),
-      ]);
-      const [imgData, detailData] = await Promise.all([
-        imgRes.json(),
-        detailRes.json(),
-      ]);
-
-      const logos = imgData.logos || [];
-      const englishLogo = logos.find((l) => l.iso_639_1 === "en") || logos[0];
-      const fetchedLogo = englishLogo?.file_path || null;
-      const fetchedGenres = detailData.genres || [];
-
-      metaCache.current[id] = { logo: fetchedLogo, genres: fetchedGenres };
-      setLogoPath(fetchedLogo);
-      setGenres(fetchedGenres);
-    } catch {
-      setLogoPath(null);
-    } finally {
-      setIsLogoLoading(false);
-    }
-  }, []);
+  const extractMeta = (data) => {
+    const logos = data?.images?.logos || [];
+    const englishLogo = logos.find((l) => l.iso_639_1 === "en") || logos[0];
+    return {
+      logo: englishLogo?.file_path || null,
+      genres: data?.genres || [],
+    };
+  };
 
   useEffect(() => {
     if (!heroMovie) return;
-    const type = heroMovie.media_type || (heroMovie.title ? "movie" : "tv");
-    fetchMeta(heroMovie.id, type);
 
-    if (moviesToDisplay.length > 1) {
-      const nextMovie = moviesToDisplay[(heroIndex + 1) % moviesToDisplay.length];
-      if (nextMovie?.backdrop_path) {
-        const img = new Image();
-        img.src = `https://image.tmdb.org/t/p/w1280${nextMovie.backdrop_path}`;
+    const controller = new AbortController();
+    const type = heroMovie.media_type || (heroMovie.title ? "movie" : "tv");
+    const cacheKey = `${type}:${heroMovie.id}`;
+
+    const applyMeta = (meta) => {
+      if (meta.logo) {
+        preloadImage(`https://image.tmdb.org/t/p/w500${meta.logo}`);
       }
+      setLogoPath(meta.logo);
+      setGenres(meta.genres);
+      setIsLogoLoading(false);
+    };
+
+    if (metaCache.current[cacheKey]) {
+      applyMeta(metaCache.current[cacheKey]);
+    } else {
+      setIsLogoLoading(true);
+      setLogoPath(null);
+      setGenres([]);
+
+      fetchMediaDetails(type, heroMovie.id, { signal: controller.signal })
+        .then((detailData) => {
+          if (controller.signal.aborted || !detailData) return;
+          const meta = extractMeta(detailData);
+          metaCache.current[cacheKey] = meta;
+          applyMeta(meta);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setLogoPath(null);
+            setIsLogoLoading(false);
+          }
+        });
     }
-  }, [heroMovie, heroIndex, moviesToDisplay, fetchMeta]);
+
+    // Warm next 2 slides (backdrop + metadata + logo) for seamless crossfades
+    if (moviesToDisplay.length > 1) {
+      [1, 2].forEach((offset) => {
+        if (offset >= moviesToDisplay.length) return;
+        const upcoming = moviesToDisplay[(safeIndex + offset) % moviesToDisplay.length];
+        if (!upcoming) return;
+        if (upcoming.backdrop_path) {
+          preloadImage(`https://image.tmdb.org/t/p/w1280${upcoming.backdrop_path}`);
+        }
+        const upcomingType = upcoming.media_type || (upcoming.title ? "movie" : "tv");
+        const upcomingKey = `${upcomingType}:${upcoming.id}`;
+        if (!metaCache.current[upcomingKey]) {
+          fetchMediaDetails(upcomingType, upcoming.id)
+            .then((data) => {
+              if (!data) return;
+              const meta = extractMeta(data);
+              metaCache.current[upcomingKey] = meta;
+              if (meta.logo) {
+                preloadImage(`https://image.tmdb.org/t/p/w500${meta.logo}`);
+              }
+            })
+            .catch(() => {});
+        }
+      });
+    }
+
+    return () => controller.abort();
+  }, [heroMovie, safeIndex, moviesToDisplay]);
 
   const goNext = useCallback(() => {
     if (!moviesToDisplay.length) return;
@@ -145,7 +170,7 @@ export const HeroBanner = ({ heroMovies, isLoading }) => {
       ? genres.slice(0, 3).map((g) => g.name)
       : [isAnime ? "Anime" : tmdbType === "movie" ? "Movie" : "TV Series", year].filter(Boolean);
 
-  const formattedIdx = String(heroIndex + 1).padStart(2, "0");
+  const formattedIdx = String(safeIndex + 1).padStart(2, "0");
   const formattedTotal = String(moviesToDisplay.length).padStart(2, "0");
 
   return (
@@ -160,10 +185,10 @@ export const HeroBanner = ({ heroMovies, isLoading }) => {
         {/* Parallax Backdrop Layer */}
         <div ref={parallaxLayerRef} className="absolute -inset-y-10 inset-x-0 will-change-transform">
           {moviesToDisplay.map((slide, idx) => {
-            const isCurrent = idx === heroIndex;
+            const isCurrent = idx === safeIndex;
             const isAdjacent =
-              idx === (heroIndex + 1) % moviesToDisplay.length ||
-              idx === (heroIndex - 1 + moviesToDisplay.length) % moviesToDisplay.length;
+              idx === (safeIndex + 1) % moviesToDisplay.length ||
+              idx === (safeIndex - 1 + moviesToDisplay.length) % moviesToDisplay.length;
 
             if (!isCurrent && !isAdjacent) return null;
 
@@ -179,6 +204,7 @@ export const HeroBanner = ({ heroMovies, isLoading }) => {
                   src={`https://image.tmdb.org/t/p/w1280${slide.backdrop_path}`}
                   alt={slide.title || slide.name}
                   decoding="async"
+                  fetchPriority={isCurrent ? "high" : "auto"}
                   className={`w-full h-full object-cover object-center md:object-top ${
                     isCurrent ? "animate-subtle-zoom" : ""
                   }`}
@@ -195,10 +221,10 @@ export const HeroBanner = ({ heroMovies, isLoading }) => {
         {/* Top Editorial HUD */}
         <div className="absolute top-0 inset-x-0 z-30 flex items-center justify-between px-5 sm:px-8 md:px-10 pt-5 sm:pt-7">
           <div className="flex items-center gap-2.5">
-            <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-black/50 backdrop-blur-xl border border-white/[0.12] text-[10px] font-semibold uppercase tracking-[0.2em] text-white/90">
+            {/* <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-black/50 backdrop-blur-xl border border-white/[0.12] text-[10px] font-semibold uppercase tracking-[0.2em] text-white/90">
               <span className="w-1.5 h-1.5 rounded-full bg-pink-500 animate-pulse" />
               Featured
-            </span>
+            </span> */}
             <span className="hidden sm:inline-flex items-center px-2.5 py-1 rounded-full bg-black/40 backdrop-blur-xl border border-white/[0.08] font-mono text-[11px] text-gray-300 tabular-nums">
               {formattedIdx} / {formattedTotal}
             </span>
@@ -219,7 +245,7 @@ export const HeroBanner = ({ heroMovies, isLoading }) => {
               <Search size={13} />
               <span>Search anime</span>
               <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-gray-300 border border-white/10">
-                ⌘K
+                ⌘ K
               </kbd>
             </button>
 
@@ -237,14 +263,14 @@ export const HeroBanner = ({ heroMovies, isLoading }) => {
         {/* Asymmetrical Editorial Content Stage */}
         <div className="absolute bottom-0 inset-x-0 z-20 flex flex-col lg:flex-row lg:items-end justify-between px-5 sm:px-8 md:px-10 pb-8 md:pb-12 gap-6 pointer-events-none">
           <div
-            key={heroIndex}
+            key={safeIndex}
             className="w-full max-w-2xl flex flex-col items-center lg:items-start text-center lg:text-left space-y-3.5 md:space-y-4 pointer-events-auto"
           >
             {/* Title / High-res Logo */}
             <div className="min-h-[76px] md:min-h-[108px] flex items-end justify-center lg:justify-start w-full animate-hero-reveal">
               <div
-                className={`w-full flex justify-center lg:justify-start transition-all duration-700 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-                  isLogoLoading ? "blur-sm opacity-60 scale-[0.98]" : "blur-0 opacity-100 scale-100"
+                className={`w-full flex justify-center lg:justify-start transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                  isLogoLoading ? "opacity-75 scale-[0.99]" : "opacity-100 scale-100"
                 }`}
               >
                 {logoUrl ? (
@@ -305,6 +331,7 @@ export const HeroBanner = ({ heroMovies, isLoading }) => {
             >
               <button
                 data-cursor="play"
+                onMouseEnter={() => prefetchMediaDetails(tmdbType, heroMovie.id)}
                 onClick={() => navigate(`/watch/${tmdbType}/${heroMovie.id}/${slug}`)}
                 className="group/btn relative overflow-hidden flex-1 flex items-center justify-center gap-2 px-6 py-3.5 bg-white text-black rounded-full font-bold text-sm hover:bg-neutral-100 transition-all duration-300 shadow-[0_14px_35px_rgba(255,255,255,0.22)] hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
               >
@@ -315,6 +342,7 @@ export const HeroBanner = ({ heroMovies, isLoading }) => {
 
               <button
                 data-cursor="explore"
+                onMouseEnter={() => prefetchMediaDetails(tmdbType, heroMovie.id)}
                 onClick={() => navigate(`/movie/${heroMovie.id}/${slug}?type=${tmdbType}`)}
                 className="flex-1 flex items-center justify-center gap-2 px-5 py-3.5 bg-white/[0.10] hover:bg-white/[0.18] backdrop-blur-xl border border-white/[0.16] text-white rounded-full font-semibold text-sm transition-all duration-300 hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
               >
@@ -364,7 +392,7 @@ export const HeroBanner = ({ heroMovies, isLoading }) => {
                       setIsPlaying(false);
                     }}
                     className={`h-2 rounded-full transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] cursor-pointer ${
-                      heroIndex === idx
+                      safeIndex === idx
                         ? "w-8 bg-gradient-to-r from-pink-500 to-purple-500 shadow-[0_0_12px_rgba(236,72,153,0.85)]"
                         : "w-2 bg-white/30 hover:bg-white/70"
                     }`}
@@ -388,7 +416,7 @@ export const HeroBanner = ({ heroMovies, isLoading }) => {
                   setIsPlaying(false);
                 }}
                 className={`h-1 rounded-full transition-all duration-300 ${
-                  heroIndex === idx ? "w-5 bg-pink-500" : "w-1.5 bg-white/30"
+                  safeIndex === idx ? "w-5 bg-pink-500" : "w-1.5 bg-white/30"
                 }`}
               />
             ))}
@@ -399,7 +427,7 @@ export const HeroBanner = ({ heroMovies, isLoading }) => {
         {isPlaying && moviesToDisplay.length > 1 && (
           <div className="absolute bottom-0 inset-x-0 h-[2px] bg-white/10 z-30 pointer-events-none">
             <div
-              key={heroIndex}
+              key={safeIndex}
               className="h-full bg-gradient-to-r from-pink-500 via-purple-500 to-cyan-400 animate-hero-progress"
             />
           </div>

@@ -1,7 +1,8 @@
-import React from "react";
+import React, { useEffect, useRef, useState, useCallback } from "react";
 import { Link } from "react-router-dom";
 import { Play, X, CheckCircle2, Bookmark, MonitorPlay, Star } from "lucide-react";
 import { createSlug } from "../utils/helpers";
+import { prefetchMediaDetails } from "../api/tmdb";
 
 const handleCardPointerMove = (e) => {
   const el = e.currentTarget;
@@ -10,7 +11,66 @@ const handleCardPointerMove = (e) => {
   el.style.setProperty("--my", `${e.clientY - rect.top}px`);
 };
 
-export const HistoryRowCard = ({ movie, onRemove, isBlurEnabled }) => {
+const SmoothPoster = ({ src, alt, className = "" }) => {
+  const imgRef = useRef(null);
+  const [loaded, setLoaded] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+    if (imgRef.current?.complete && imgRef.current?.naturalWidth > 0) {
+      setLoaded(true);
+    } else {
+      setLoaded(false);
+    }
+  }, [src]);
+
+  return (
+    <img
+      ref={imgRef}
+      src={failed ? "/No-Poster.png" : src}
+      alt={alt}
+      loading="lazy"
+      decoding="async"
+      onLoad={() => setLoaded(true)}
+      onError={() => {
+        setFailed(true);
+        setLoaded(true);
+      }}
+      className={`${className} transition-opacity duration-500 ease-out ${
+        loaded ? "opacity-100" : "opacity-0"
+      }`}
+    />
+  );
+};
+
+const useHoverPrefetch = (type, id) => {
+  const timerRef = useRef(null);
+
+  const onPointerEnter = useCallback(() => {
+    if (!id) return;
+    timerRef.current = setTimeout(() => {
+      prefetchMediaDetails(type, id);
+    }, 90);
+  }, [type, id]);
+
+  const onPointerLeave = useCallback(() => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => onPointerLeave(), [onPointerLeave]);
+
+  return { onPointerEnter, onPointerLeave };
+};
+
+export const HistoryRowCard = React.memo(({ movie, onRemove, isBlurEnabled }) => {
+  const mediaType =
+    movie?.mediaType || movie?.media_type || (movie?.first_air_date ? "tv" : "movie");
+  const prefetchHandlers = useHoverPrefetch(mediaType, movie?.id);
+
   if (!movie) return null;
   const title = movie.title || movie.name;
   const slug = createSlug(title);
@@ -23,7 +83,6 @@ export const HistoryRowCard = ({ movie, onRemove, isBlurEnabled }) => {
 
   const season = movie.lastPlayedSeason || 1;
   const episode = movie.lastPlayedEpisode || 1;
-  const mediaType = movie.mediaType || movie.media_type || (movie.first_air_date ? "tv" : "movie");
 
   const toPath =
     mediaType === "tv"
@@ -36,15 +95,14 @@ export const HistoryRowCard = ({ movie, onRemove, isBlurEnabled }) => {
     <div
       data-cursor="play"
       onMouseMove={handleCardPointerMove}
+      {...prefetchHandlers}
       className="relative group w-full aspect-[2/3] cursor-pointer snap-start"
     >
-      <div className="relative w-full h-full rounded-2xl overflow-hidden bg-[#111115] border border-white/[0.08] group-hover:border-pink-500/45 transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] shadow-[0_6px_20px_rgba(0,0,0,0.45)] group-hover:-translate-y-1.5 group-hover:shadow-[0_24px_45px_-14px_rgba(236,72,153,0.3)]">
+      <div className="relative w-full h-full rounded-md overflow-hidden bg-[#111115] border border-white/[0.08] group-hover:border-pink-500/45 transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] shadow-[0_6px_20px_rgba(0,0,0,0.45)] group-hover:-translate-y-1.5 group-hover:shadow-[0_24px_45px_-14px_rgba(236,72,153,0.3)]">
         <Link to={toPath} className="block w-full h-full relative">
-          <img
+          <SmoothPoster
             src={image}
             alt={title}
-            decoding="async"
-            loading="lazy"
             className={`w-full h-full object-cover transform-gpu transition-transform duration-700 ease-[cubic-bezier(0.22,1,0.36,1)] bg-neutral-900 group-hover:scale-[1.06] ${
               shouldApplyBlur ? "blur-xl scale-125 opacity-60" : ""
             }`}
@@ -91,9 +149,10 @@ export const HistoryRowCard = ({ movie, onRemove, isBlurEnabled }) => {
       )}
     </div>
   );
-};
+});
+HistoryRowCard.displayName = "HistoryRowCard";
 
-export const MovieCard = ({
+export const MovieCard = React.memo(({
   movie,
   onRemove,
   isBlurEnabled,
@@ -101,9 +160,11 @@ export const MovieCard = ({
   isInMyList,
   toggleMyList,
 }) => {
+  const type = movie?.mediaType || movie?.media_type || (movie?.title ? "movie" : "tv");
+  const prefetchHandlers = useHoverPrefetch(type, movie?.id);
+
   if (!movie) return null;
 
-  const type = movie.mediaType || movie.media_type || (movie.title ? "movie" : "tv");
   const title = movie.title || movie.name;
   const posterSrc = movie.poster_path
     ? `https://image.tmdb.org/t/p/w342${movie.poster_path}`
@@ -122,18 +183,17 @@ export const MovieCard = ({
     <div
       data-cursor="view"
       onMouseMove={handleCardPointerMove}
+      {...prefetchHandlers}
       className="group w-full flex flex-col gap-2.5 snap-start"
     >
       <div className="relative w-full aspect-[2/3]">
         <Link
           to={`/movie/${movie.id}/${slug}?type=${type}`}
-          className="block w-full h-full rounded-2xl overflow-hidden bg-[#111115] border border-white/[0.07] group-hover:border-white/[0.22] shadow-[0_6px_18px_rgba(0,0,0,0.45)] group-hover:-translate-y-1.5 group-hover:shadow-[0_24px_42px_-14px_rgba(0,0,0,0.9)] transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)]"
+          className="block w-full h-full rounded-md overflow-hidden bg-[#111115] border border-white/[0.07] group-hover:border-white/[0.22] shadow-[0_6px_18px_rgba(0,0,0,0.45)] group-hover:-translate-y-1.5 group-hover:shadow-[0_24px_42px_-14px_rgba(0,0,0,0.9)] transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)]"
         >
-          <img
+          <SmoothPoster
             src={posterSrc}
             alt={title}
-            loading="lazy"
-            decoding="async"
             className={`w-full h-full object-cover transform-gpu transition-transform duration-700 ease-[cubic-bezier(0.22,1,0.36,1)] bg-neutral-900 group-hover:scale-[1.07] ${
               shouldApplyBlur ? "blur-md scale-110 opacity-60" : ""
             }`}
@@ -237,15 +297,18 @@ export const MovieCard = ({
       </div>
     </div>
   );
-};
+});
+MovieCard.displayName = "MovieCard";
 
-export const TrendingMovieCard = ({ movie, index }) => {
+export const TrendingMovieCard = React.memo(({ movie, index }) => {
+  const type = movie?.media_type || (movie?.title ? "movie" : "tv");
+  const prefetchHandlers = useHoverPrefetch(type, movie?.id);
+
   if (!movie) return null;
   const title = movie.title || movie.name;
   const posterSrc = movie.poster_path
     ? `https://image.tmdb.org/t/p/w342${movie.poster_path}`
     : "/No-Poster.png";
-  const type = movie.media_type || (movie.title ? "movie" : "tv");
   const slug = createSlug(title);
   const toPath = `/movie/${movie.id}/${slug}?type=${type}`;
   const rating = movie.vote_average > 0 ? movie.vote_average.toFixed(1) : null;
@@ -254,6 +317,7 @@ export const TrendingMovieCard = ({ movie, index }) => {
     <div
       data-cursor="view"
       onMouseMove={handleCardPointerMove}
+      {...prefetchHandlers}
       className="relative flex-shrink-0 w-full group py-2 snap-start px-1.5"
     >
       <div className="absolute -left-1 bottom-7 md:bottom-6 z-20 select-none pointer-events-none transition-transform duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:-translate-y-1.5 group-hover:scale-105">
@@ -270,12 +334,10 @@ export const TrendingMovieCard = ({ movie, index }) => {
       </div>
 
       <Link to={toPath} className="block w-full relative pl-10 md:pl-14 z-10">
-        <div className="relative rounded-2xl overflow-hidden aspect-[2/3] transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] transform group-hover:-translate-y-1.5 border border-white/[0.08] group-hover:border-pink-500/45 bg-[#111115] shadow-[0_8px_22px_rgba(0,0,0,0.45)] group-hover:shadow-[0_26px_48px_-14px_rgba(236,72,153,0.38)]">
-          <img
+        <div className="relative rounded-md overflow-hidden aspect-[2/3] transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] transform group-hover:-translate-y-1.5 border border-white/[0.08] group-hover:border-pink-500/45 bg-[#111115] shadow-[0_8px_22px_rgba(0,0,0,0.45)] group-hover:shadow-[0_26px_48px_-14px_rgba(236,72,153,0.38)]">
+          <SmoothPoster
             src={posterSrc}
             alt={title}
-            loading="lazy"
-            decoding="async"
             className="w-full h-full object-cover transform-gpu transition-transform duration-700 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-[1.07]"
           />
 
@@ -303,4 +365,5 @@ export const TrendingMovieCard = ({ movie, index }) => {
       </Link>
     </div>
   );
-};
+});
+TrendingMovieCard.displayName = "TrendingMovieCard";

@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import gsap from "gsap";
 import { useAuth } from "../AuthContext";
-import { API_KEY, BASE_URL } from "../api/tmdb";
+import { tmdbFetch } from "../api/tmdb";
 
 const FALLBACK_POSTERS = [
   "/8cdWjvZQUExUUTzyp4t6EDMubfO.jpg",
@@ -51,12 +51,14 @@ const Login = () => {
   }, [currentUser, navigate]);
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     const fetchPosters = async () => {
       try {
-        const res = await fetch(`${BASE_URL}/trending/all/week?api_key=${API_KEY}`);
-        const data = await res.json();
-        if (!cancelled && Array.isArray(data.results)) {
+        const data = await tmdbFetch("/trending/all/week", {
+          signal: controller.signal,
+          ttl: 30 * 60 * 1000,
+        });
+        if (!controller.signal.aborted && Array.isArray(data?.results)) {
           const validPosters = data.results
             .filter((item) => item.poster_path)
             .slice(0, 16)
@@ -71,7 +73,7 @@ const Login = () => {
     };
     fetchPosters();
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, []);
 

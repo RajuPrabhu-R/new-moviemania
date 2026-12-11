@@ -27,10 +27,13 @@ import { useNavigate } from "react-router-dom";
 import RelatedContent from "./RelatedContent";
 import gsap from "gsap";
 import { useUserData } from "../UserDataContext";
-import { API_KEY, BASE_URL } from "../api/tmdb";
+import {
+  fetchMediaDetails,
+  fetchSeasonEpisodes,
+  prefetchSeasonEpisodes,
+  formatSeasonEpisodes,
+} from "../api/tmdb";
 import { createSlug } from "../utils/helpers";
-
-const SHOWS_REQUIRING_EPISODE_MERGE = [17572, 17463, 1877];
 
 const GenrePill = ({ genre, mediaType, onNavigate }) => {
   const handleClick = () => {
@@ -90,28 +93,28 @@ const MovieDetails = ({ movie, isBlurEnabled, setIsBlurEnabled, onClose }) => {
       gsap.fromTo(
         ".backdrop-bg",
         { opacity: 0, scale: 1.05 },
-        { opacity: 0.65, scale: 1, duration: 1.1, ease: "power2.out" }
+        { opacity: 0.65, scale: 1, duration: 0.9, ease: "power2.out" }
       );
 
       if (posterRef.current) {
         gsap.fromTo(
           posterRef.current,
-          { y: 20, opacity: 0, scale: 0.96 },
-          { y: 0, opacity: 1, scale: 1, duration: 0.6, ease: "power3.out", delay: 0.08, clearProps: "transform" }
+          { y: 18, opacity: 0, scale: 0.97 },
+          { y: 0, opacity: 1, scale: 1, duration: 0.5, ease: "power3.out", delay: 0.05, clearProps: "transform" }
         );
       }
 
       if (contentRef.current) {
         gsap.fromTo(
           contentRef.current.children,
-          { y: 16, opacity: 0 },
+          { y: 14, opacity: 0 },
           {
             y: 0,
             opacity: 1,
-            duration: 0.45,
-            stagger: 0.06,
+            duration: 0.4,
+            stagger: 0.05,
             ease: "power2.out",
-            delay: 0.12,
+            delay: 0.08,
             clearProps: "all",
           }
         );
@@ -125,7 +128,7 @@ const MovieDetails = ({ movie, isBlurEnabled, setIsBlurEnabled, onClose }) => {
     setTimeout(() => {
       if (onClose) onClose();
       else navigate(-1);
-    }, 250);
+    }, 220);
   };
 
   useEffect(() => {
@@ -182,14 +185,12 @@ const MovieDetails = ({ movie, isBlurEnabled, setIsBlurEnabled, onClose }) => {
     );
   }, [episodes, searchQuery]);
 
+  // Populate details directly from prop if already appended; otherwise fetch once via cached layer
   useEffect(() => {
     if (!movie) return;
 
-    setTrailer(null);
     setShowTrailer(false);
     setSearchQuery("");
-    setLogoPath(null);
-    setGenres([]);
     setSelectedSeason(1);
     setIsExpanded(false);
 
@@ -197,103 +198,91 @@ const MovieDetails = ({ movie, isBlurEnabled, setIsBlurEnabled, onClose }) => {
       scrollContainerRef.current.scrollTo({ top: 0, behavior: "smooth" });
     }
 
-    let cancelled = false;
+    const applyDetails = (data) => {
+      setGenres(data.genres || []);
+      setCast(data.credits?.cast?.slice(0, 6) || []);
+      setRuntime(data.runtime || data.episode_run_time?.[0] || null);
+      setSeasons(data.seasons?.filter((s) => s.season_number > 0) || []);
+      const recs =
+        data.recommendations?.results?.length > 0
+          ? data.recommendations.results
+          : data.similar?.results || [];
+      setRecommendations(recs.filter((r) => r.poster_path).slice(0, 12));
 
-    const fetchDetails = async () => {
-      try {
-        const type = movie.media_type || (movie.title ? "movie" : "tv");
-        const res = await fetch(
-          `${BASE_URL}/${type}/${movie.id}?api_key=${API_KEY}&append_to_response=credits,images,seasons,recommendations,videos`
-        );
-        const data = await res.json();
-        if (cancelled) return;
+      const officialTrailer =
+        data.videos?.results?.find((v) => v.site === "YouTube" && v.type === "Trailer") ||
+        data.videos?.results?.find((v) => v.site === "YouTube");
+      setTrailer(officialTrailer?.key || null);
 
-        setGenres(data.genres || []);
-        setCast(data.credits?.cast?.slice(0, 6) || []);
-        setRuntime(data.runtime || data.episode_run_time?.[0] || null);
-        setSeasons(data.seasons?.filter((s) => s.season_number > 0) || []);
-        setRecommendations(
-          data.recommendations?.results?.filter((r) => r.poster_path).slice(0, 12) || []
-        );
-
-        const officialTrailer =
-          data.videos?.results?.find((v) => v.site === "YouTube" && v.type === "Trailer") ||
-          data.videos?.results?.find((v) => v.site === "YouTube");
-        setTrailer(officialTrailer?.key || null);
-
-        const logos = data.images?.logos || [];
-        const englishLogo = logos.find((l) => l.iso_639_1 === "en") || logos[0];
-        setLogoPath(englishLogo?.file_path || null);
-      } catch (err) {
-        if (!cancelled) console.error("Error fetching details:", err);
-      }
+      const logos = data.images?.logos || [];
+      const englishLogo = logos.find((l) => l.iso_639_1 === "en") || logos[0];
+      setLogoPath(englishLogo?.file_path || null);
     };
 
-    fetchDetails();
+    const hasCompletePayload =
+      movie.credits !== undefined &&
+      movie.images !== undefined &&
+      movie.videos !== undefined;
+
+    if (hasCompletePayload) {
+      applyDetails(movie);
+      return;
+    }
+
+    const controller = new AbortController();
+    const type = movie.media_type || (movie.title ? "movie" : "tv");
+
+    fetchMediaDetails(type, movie.id, { signal: controller.signal })
+      .then((data) => {
+        if (!controller.signal.aborted && data) {
+          applyDetails(data);
+        }
+      })
+      .catch((err) => {
+        if (err?.name !== "AbortError") {
+          console.error("Error fetching details:", err);
+        }
+      });
+
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [movie]);
 
   useEffect(() => {
     if (!isTV || !movie?.id) return;
-    let cancelled = false;
+    const controller = new AbortController();
 
-    const fetchEpisodes = async () => {
+    const loadEpisodes = async () => {
       setLoadingEpisodes(true);
       try {
-        const res = await fetch(
-          `${BASE_URL}/tv/${movie.id}/season/${selectedSeason}?api_key=${API_KEY}`
-        );
-        const data = await res.json();
+        const data = await fetchSeasonEpisodes(movie.id, selectedSeason, {
+          signal: controller.signal,
+        });
 
-        if (!cancelled) {
-          const rawEpisodes = data.episodes || [];
+        if (!controller.signal.aborted && data) {
+          setEpisodes(formatSeasonEpisodes(movie.id, data.episodes || []));
 
-          if (SHOWS_REQUIRING_EPISODE_MERGE.includes(movie.id)) {
-            const combinedEpisodes = [];
-
-            for (let i = 0; i < rawEpisodes.length; i += 2) {
-              const ep1 = rawEpisodes[i];
-              const ep2 = rawEpisodes[i + 1];
-
-              if (!ep2) {
-                ep1.combined_episode_number = Math.floor(i / 2) + 1;
-                combinedEpisodes.push(ep1);
-                continue;
-              }
-
-              combinedEpisodes.push({
-                ...ep1,
-                id: `${ep1.id}-${ep2.id}`,
-                combined_episode_number: Math.floor(i / 2) + 1,
-                name: `${ep1.name} / ${ep2.name}`,
-                overview: ep1.overview || ep2.overview,
-                runtime: (ep1.runtime || 11) + (ep2.runtime || 11),
-                segments: [ep1, ep2],
-              });
-            }
-            setEpisodes(combinedEpisodes);
-          } else {
-            const standardEpisodes = rawEpisodes.map((ep) => ({
-              ...ep,
-              combined_episode_number: ep.episode_number,
-            }));
-            setEpisodes(standardEpisodes);
+          // Silently prefetch next season if available
+          const currentIdx = seasons.findIndex((s) => s.season_number === selectedSeason);
+          if (currentIdx !== -1 && currentIdx + 1 < seasons.length) {
+            prefetchSeasonEpisodes(movie.id, seasons[currentIdx + 1].season_number);
           }
         }
       } catch (err) {
-        if (!cancelled) console.error("Error fetching episodes:", err);
+        if (err?.name !== "AbortError") {
+          console.error("Error fetching episodes:", err);
+        }
       } finally {
-        if (!cancelled) setLoadingEpisodes(false);
+        if (!controller.signal.aborted) setLoadingEpisodes(false);
       }
     };
 
-    fetchEpisodes();
+    loadEpisodes();
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [selectedSeason, movie?.id, isTV]);
+  }, [selectedSeason, movie?.id, isTV, seasons]);
 
   const proceedToPlay = (s = 1, e = 1) => {
     const type = isTV ? "tv" : "movie";

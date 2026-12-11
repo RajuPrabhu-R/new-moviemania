@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, useCallback } from "react";
+import React, { useEffect, useState, useRef, useCallback } from "react";
 import { Link, useNavigate, useLocation, useSearchParams } from "react-router-dom";
 import {
   Star,
@@ -16,15 +16,11 @@ import {
   Eye,
   ArrowRight,
 } from "lucide-react";
-import gsap from "gsap";
-import { ScrollTrigger } from "gsap/ScrollTrigger";
 import { MovieCardSkeleton } from "../HeroAndMovieCardSkeletons/MovieCardSkeleton.jsx";
 import { createSlug } from "../utils/helpers";
 import { HistoryRowCard, MovieCard, TrendingMovieCard } from "./MovieCards.jsx";
 import { useAuth } from "../AuthContext.jsx";
 import { useSmoothScroll } from "./SmoothScrollProvider.jsx";
-
-gsap.registerPlugin(ScrollTrigger);
 
 // ─── AMBIENT BACKGROUND ────────────────────────────────────────────────────────
 export const AmbientBackdrop = () => (
@@ -38,7 +34,7 @@ export const AmbientBackdrop = () => (
 );
 
 // ─── DESKTOP SIDE RAIL NAVIGATION ─────────────────────────────────────────────
-export const TopNavBar = ({ isBlurEnabled, setIsBlurEnabled }) => {
+export const TopNavBar = React.memo(({ isBlurEnabled, setIsBlurEnabled }) => {
   const location = useLocation();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -203,7 +199,8 @@ export const TopNavBar = ({ isBlurEnabled, setIsBlurEnabled }) => {
       )}
     </>
   );
-};
+});
+TopNavBar.displayName = "TopNavBar";
 
 // ─── LOADERS ──────────────────────────────────────────────────────────────────
 export const RowLoader = () => (
@@ -224,15 +221,18 @@ export const NoResultsFound = ({ query }) => (
 );
 
 // ─── AWWWARDS SPLIT-LINE PRELOADER ────────────────────────────────────────────
-export const Preloader = ({ isLoaded }) => {
-  const [hidden, setHidden] = useState(false);
+export const Preloader = ({ isLoaded, skipOnWarmStart = false }) => {
+  const [hidden, setHidden] = useState(skipOnWarmStart);
   const [splitOpen, setSplitOpen] = useState(false);
   const [isComplete, setIsComplete] = useState(false);
-  const [progress, setProgress] = useState(0);
   const targetRef = useRef(0);
   const currentRef = useRef(0);
+  const pctRef = useRef(null);
+  const barRef = useRef(null);
+  const statusRef = useRef(null);
 
   useEffect(() => {
+    if (hidden) return;
     targetRef.current = isLoaded ? 100 : 18;
     if (isLoaded) return;
 
@@ -244,23 +244,37 @@ export const Preloader = ({ isLoaded }) => {
     }, 180);
 
     return () => clearInterval(interval);
-  }, [isLoaded]);
+  }, [isLoaded, hidden]);
 
   useEffect(() => {
+    if (hidden) return;
     let rafId;
     const step = () => {
       const target = targetRef.current;
       const current = currentRef.current;
       const diff = target - current;
       const next =
-        Math.abs(diff) < 0.35 ? target : current + diff * (isLoaded ? 0.2 : 0.1);
+        Math.abs(diff) < 0.35 ? target : current + diff * (isLoaded ? 0.24 : 0.12);
 
       currentRef.current = next;
-      setProgress(next);
+      const pct = Math.min(100, Math.round(next));
+      const scale = Math.min(1, next / 100);
+
+      if (pctRef.current) {
+        pctRef.current.textContent = String(pct).padStart(2, "0");
+      }
+      if (barRef.current) {
+        barRef.current.style.transform = `scaleX(${scale})`;
+      }
+      if (statusRef.current) {
+        statusRef.current.textContent = pct >= 100 ? "Ready" : "Loading Experience";
+      }
 
       if (isLoaded && next >= 99.6) {
         currentRef.current = 100;
-        setProgress(100);
+        if (pctRef.current) pctRef.current.textContent = "100";
+        if (barRef.current) barRef.current.style.transform = "scaleX(1)";
+        if (statusRef.current) statusRef.current.textContent = "Ready";
         setIsComplete(true);
         return;
       }
@@ -269,23 +283,20 @@ export const Preloader = ({ isLoaded }) => {
 
     rafId = requestAnimationFrame(step);
     return () => cancelAnimationFrame(rafId);
-  }, [isLoaded]);
+  }, [isLoaded, hidden]);
 
   useEffect(() => {
-    if (!isComplete) return;
+    if (!isComplete || hidden) return;
 
-    const splitTimer = setTimeout(() => setSplitOpen(true), 150);
-    const hideTimer = setTimeout(() => setHidden(true), 920);
+    const splitTimer = setTimeout(() => setSplitOpen(true), 120);
+    const hideTimer = setTimeout(() => setHidden(true), 840);
     return () => {
       clearTimeout(splitTimer);
       clearTimeout(hideTimer);
     };
-  }, [isComplete]);
+  }, [isComplete, hidden]);
 
   if (hidden) return null;
-
-  const pct = Math.min(100, Math.round(progress));
-  const scale = Math.min(1, progress / 100);
 
   return (
     <div
@@ -353,7 +364,7 @@ export const Preloader = ({ isLoaded }) => {
             }`}
           >
             <span className="w-1.5 h-1.5 rounded-full bg-pink-500 animate-pulse" />
-            <span>{pct >= 100 ? "Ready" : "Loading Experience"}</span>
+            <span ref={statusRef}>Loading Experience</span>
           </div>
 
           <div
@@ -362,10 +373,11 @@ export const Preloader = ({ isLoaded }) => {
             }`}
           >
             <span
+              ref={pctRef}
               className="text-4xl sm:text-6xl md:text-7xl font-extrabold text-white leading-none tracking-tighter"
               style={{ fontFamily: "var(--font-display)" }}
             >
-              {String(pct).padStart(2, "0")}
+              00
             </span>
             <span className="font-mono text-sm sm:text-base font-semibold text-pink-500">
               %
@@ -381,8 +393,9 @@ export const Preloader = ({ isLoaded }) => {
         }`}
       >
         <div
+          ref={barRef}
           className="relative h-full w-full origin-left bg-gradient-to-r from-pink-500 via-purple-400 to-cyan-400 shadow-[0_0_16px_rgba(236,72,153,0.9)] will-change-transform"
-          style={{ transform: `scaleX(${scale})` }}
+          style={{ transform: "scaleX(0)" }}
         >
           <span className="absolute right-0 top-1/2 -translate-y-1/2 w-2 h-2 rounded-full bg-white shadow-[0_0_14px_3px_rgba(236,72,153,0.95)]" />
         </div>
@@ -417,7 +430,7 @@ export const ScrollToTopButton = () => {
 };
 
 // ─── EDITORIAL MOVIE ROW ──────────────────────────────────────────────────────
-export const MovieRow = ({
+export const MovieRow = React.memo(({
   title,
   indexLabel,
   movies,
@@ -435,35 +448,59 @@ export const MovieRow = ({
 
   const rowRef = useRef(null);
   const trackRef = useRef(null);
+  const [isRevealed, setIsRevealed] = useState(false);
+  const [canScrollLeft, setCanScrollLeft] = useState(false);
+  const [canScrollRight, setCanScrollRight] = useState(false);
+
+  // Smooth, reliable intersection reveal (never gets stuck at opacity 0)
+  useEffect(() => {
+    const el = rowRef.current;
+    if (!el || isRevealed) return;
+
+    if (typeof IntersectionObserver === "undefined") {
+      setIsRevealed(true);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          setIsRevealed(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "120px 0px", threshold: 0.01 }
+    );
+
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [isRevealed, shouldShowContent, isLoading]);
+
+  const updateScrollState = useCallback(() => {
+    const el = trackRef.current;
+    if (!el) return;
+    setCanScrollLeft(el.scrollLeft > 12);
+    setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 12);
+  }, []);
 
   useEffect(() => {
-    if (!rowRef.current) return;
-    const ctx = gsap.context(() => {
-      gsap.fromTo(
-        rowRef.current,
-        { opacity: 0, y: 28 },
-        {
-          opacity: 1,
-          y: 0,
-          duration: 0.75,
-          ease: "power3.out",
-          clearProps: "transform",
-          scrollTrigger: {
-            trigger: rowRef.current,
-            start: "top 92%",
-            once: true,
-          },
-        }
-      );
-    }, rowRef);
+    const el = trackRef.current;
+    if (!el) return;
 
-    return () => ctx.revert();
-  }, []);
+    updateScrollState();
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(updateScrollState)
+        : null;
+    ro?.observe(el);
+
+    return () => ro?.disconnect();
+  }, [updateScrollState, movies?.length, isLoading]);
 
   const scrollTrack = useCallback((direction) => {
     const el = trackRef.current;
     if (!el) return;
-    const distance = Math.max(el.clientWidth * 0.75, 320);
+    const distance = Math.max(el.clientWidth * 0.78, 320);
     el.scrollBy({
       left: direction === "right" ? distance : -distance,
       behavior: "smooth",
@@ -497,7 +534,9 @@ export const MovieRow = ({
   return (
     <section
       ref={rowRef}
-      className={`group/row mb-6 md:mb-10 relative mt-3 md:mt-6 z-10 w-full ${
+      className={`group/row mb-6 md:mb-10 relative mt-3 md:mt-6 z-10 w-full transition-all duration-700 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+        isRevealed ? "opacity-100 translate-y-0" : "opacity-0 translate-y-6"
+      } ${
         isAdultRow
           ? "border-l-2 border-red-500/70 bg-gradient-to-r from-red-500/[0.04] to-transparent py-4 rounded-r-2xl"
           : ""
@@ -548,7 +587,11 @@ export const MovieRow = ({
             type="button"
             onClick={() => scrollTrack("left")}
             aria-label={`Scroll ${title} left`}
-            className="hidden md:flex absolute -left-2 top-[40%] -translate-y-1/2 z-30 w-10 h-10 items-center justify-center rounded-full bg-black/80 hover:bg-pink-600 text-white border border-white/15 backdrop-blur-md opacity-0 group-hover/row:opacity-100 transition-all duration-300 shadow-xl hover:scale-105 cursor-pointer"
+            className={`hidden md:flex absolute -left-2 top-[40%] -translate-y-1/2 z-30 w-10 h-10 items-center justify-center rounded-full bg-black/80 hover:bg-pink-600 text-white border border-white/15 backdrop-blur-md transition-all duration-300 shadow-xl hover:scale-105 cursor-pointer ${
+              canScrollLeft
+                ? "opacity-0 group-hover/row:opacity-100 pointer-events-auto"
+                : "opacity-0 pointer-events-none"
+            }`}
           >
             <ChevronLeft size={18} />
           </button>
@@ -557,14 +600,19 @@ export const MovieRow = ({
             type="button"
             onClick={() => scrollTrack("right")}
             aria-label={`Scroll ${title} right`}
-            className="hidden md:flex absolute -right-2 top-[40%] -translate-y-1/2 z-30 w-10 h-10 items-center justify-center rounded-full bg-black/80 hover:bg-pink-600 text-white border border-white/15 backdrop-blur-md opacity-0 group-hover/row:opacity-100 transition-all duration-300 shadow-xl hover:scale-105 cursor-pointer"
+            className={`hidden md:flex absolute -right-2 top-[40%] -translate-y-1/2 z-30 w-10 h-10 items-center justify-center rounded-full bg-black/80 hover:bg-pink-600 text-white border border-white/15 backdrop-blur-md transition-all duration-300 shadow-xl hover:scale-105 cursor-pointer ${
+              canScrollRight
+                ? "opacity-0 group-hover/row:opacity-100 pointer-events-auto"
+                : "opacity-0 pointer-events-none"
+            }`}
           >
             <ChevronRight size={18} />
           </button>
 
           <div
             ref={trackRef}
-            className="flex gap-3.5 md:gap-4 pt-2 pb-4 overflow-x-auto scrollbar-hide snap-x snap-proximity row-edge-fade px-1"
+            onScroll={updateScrollState}
+            className="flex gap-1 md:gap-2 pt-2 pb-4 overflow-x-auto scrollbar-hide snap-x snap-proximity row-edge-fade px-1 scroll-smooth"
           >
             {shouldShowContent &&
               movies.map((movie, index) => (
@@ -602,7 +650,8 @@ export const MovieRow = ({
       </div>
     </section>
   );
-};
+});
+MovieRow.displayName = "MovieRow";
 
 // ─── MOBILE MENU ──────────────────────────────────────────────────────────────
 export const MenuLink = ({ to, label, onClick, small, icon }) => (

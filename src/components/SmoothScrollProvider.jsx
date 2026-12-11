@@ -1,5 +1,13 @@
-import React, { createContext, useContext, useEffect, useRef, useState } from "react";
-import { useLocation } from "react-router-dom";
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useLocation, useNavigationType } from "react-router-dom";
 import Lenis from "@studio-freight/lenis";
 import gsap from "gsap";
 import { ScrollTrigger } from "gsap/ScrollTrigger";
@@ -10,13 +18,18 @@ const SmoothScrollContext = createContext({ lenis: null, scrollToTop: () => {} }
 
 export const useSmoothScroll = () => useContext(SmoothScrollContext);
 
+const isOverlayPath = (path) =>
+  path.startsWith("/watch/") || path.startsWith("/movie/");
+
 export const SmoothScrollProvider = ({ children }) => {
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
+  const navigationType = useNavigationType();
   const lenisRef = useRef(null);
   const [lenisInstance, setLenisInstance] = useState(null);
+  const scrollPositionsRef = useRef(new Map());
+  const prevRouteRef = useRef({ key: `${pathname}${search}`, pathname });
 
-  const isOverlayRoute =
-    pathname.startsWith("/watch/") || pathname.startsWith("/movie/");
+  const isOverlayRoute = isOverlayPath(pathname);
 
   useEffect(() => {
     const prefersReducedMotion =
@@ -26,13 +39,13 @@ export const SmoothScrollProvider = ({ children }) => {
     if (prefersReducedMotion) return;
 
     const lenis = new Lenis({
-      duration: 1.15,
+      duration: 1.05,
       easing: (t) => Math.min(1, 1.001 - Math.pow(2, -10 * t)),
       orientation: "vertical",
       gestureOrientation: "vertical",
       smoothWheel: true,
       wheelMultiplier: 0.95,
-      touchMultiplier: 1.4,
+      touchMultiplier: 1.35,
       infinite: false,
     });
 
@@ -67,24 +80,63 @@ export const SmoothScrollProvider = ({ children }) => {
   }, [isOverlayRoute]);
 
   useEffect(() => {
-    if (lenisRef.current) {
-      lenisRef.current.scrollTo(0, { immediate: true });
-    } else {
-      window.scrollTo({ top: 0, left: 0, behavior: "instant" });
-    }
-    ScrollTrigger.refresh();
-  }, [pathname]);
+    const prev = prevRouteRef.current;
+    const currentKey = `${pathname}${search}`;
 
-  const scrollToTop = () => {
+    // Save scroll position when navigating away from a non-overlay page
+    if (!isOverlayPath(prev.pathname) && prev.key !== currentKey) {
+      scrollPositionsRef.current.set(prev.key, window.scrollY);
+    }
+
+    prevRouteRef.current = { key: currentKey, pathname };
+
+    // Do not disturb underlying scroll when opening /movie or /watch overlays
+    if (isOverlayPath(pathname)) {
+      return;
+    }
+
+    const wasOverlay = isOverlayPath(prev.pathname);
+    const savedY = scrollPositionsRef.current.get(currentKey);
+
+    if (navigationType === "POP" || wasOverlay) {
+      if (typeof savedY === "number" && savedY > 0) {
+        requestAnimationFrame(() => {
+          if (lenisRef.current) {
+            lenisRef.current.scrollTo(savedY, { immediate: true });
+          } else {
+            window.scrollTo({ top: savedY, left: 0, behavior: "instant" });
+          }
+        });
+      }
+    } else if (prev.key !== currentKey) {
+      if (lenisRef.current) {
+        lenisRef.current.scrollTo(0, { immediate: true });
+      } else {
+        window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+      }
+    }
+
+    const rafId = requestAnimationFrame(() => {
+      ScrollTrigger.refresh();
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [pathname, search, navigationType]);
+
+  const scrollToTop = useCallback(() => {
     if (lenisRef.current) {
-      lenisRef.current.scrollTo(0, { duration: 1.1 });
+      lenisRef.current.scrollTo(0, { duration: 1.0 });
     } else {
       window.scrollTo({ top: 0, behavior: "smooth" });
     }
-  };
+  }, []);
+
+  const value = useMemo(
+    () => ({ lenis: lenisInstance, scrollToTop }),
+    [lenisInstance, scrollToTop]
+  );
 
   return (
-    <SmoothScrollContext.Provider value={{ lenis: lenisInstance, scrollToTop }}>
+    <SmoothScrollContext.Provider value={value}>
       {children}
     </SmoothScrollContext.Provider>
   );

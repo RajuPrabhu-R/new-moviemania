@@ -1,12 +1,12 @@
 import React, { useEffect, useState, useRef } from "react";
-import { useParams, useSearchParams } from "react-router-dom";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import { Loader2 } from "lucide-react";
 import DedicatedPlayerScreen from "./DedicatedPlayerScreen";
 import { StatusBar } from "@capacitor/status-bar";
 import { ScreenOrientation } from "@capacitor/screen-orientation";
 import { KeepAwake } from "@capacitor-community/keep-awake";
 import { Capacitor } from "@capacitor/core";
-import { API_KEY, BASE_URL } from "../api/tmdb";
+import { fetchMediaDetails } from "../api/tmdb";
 import { useUserData } from "../UserDataContext";
 
 export const PlayerScreenWrapper = ({ isBlurEnabled, setIsBlurEnabled }) => {
@@ -54,18 +54,17 @@ export const PlayerScreenWrapper = ({ isBlurEnabled, setIsBlurEnabled }) => {
 
   useEffect(() => {
     if (!id) return;
-    let cancelled = false;
+    const controller = new AbortController();
 
     const fetchDetails = async () => {
       setLoading(true);
       try {
-        const res = await fetch(
-          `${BASE_URL}/${mediaType}/${id}?api_key=${API_KEY}&append_to_response=seasons,recommendations,similar&include_adult=true`
-        );
-        const data = await res.json();
-        if (data.success === false) throw new Error("Content not found");
+        const data = await fetchMediaDetails(mediaType, id, {
+          signal: controller.signal,
+        });
+        if (!data || data.success === false) throw new Error("Content not found");
 
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setMovieData({ ...data, media_type: mediaType });
           addToHistoryRef.current?.({
             ...data,
@@ -75,15 +74,17 @@ export const PlayerScreenWrapper = ({ isBlurEnabled, setIsBlurEnabled }) => {
           });
         }
       } catch (error) {
-        console.error("Failed to fetch player content:", error);
+        if (error?.name !== "AbortError") {
+          console.error("Failed to fetch player content:", error);
+        }
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     };
 
     fetchDetails();
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [id, mediaType, currentSeason, currentEpisode]);
 
@@ -118,9 +119,9 @@ export const PlayerScreenWrapper = ({ isBlurEnabled, setIsBlurEnabled }) => {
   ) : (
     <div className="fixed inset-0 z-[1000] bg-[#050507] text-white flex items-center justify-center flex-col gap-4">
       <p className="text-gray-300">Content not found.</p>
-      <a href="#/" className="text-pink-500 underline text-sm">
+      <Link to="/" className="text-pink-500 hover:text-pink-400 underline text-sm">
         Go Home
-      </a>
+      </Link>
     </div>
   );
 };

@@ -11,7 +11,7 @@ import {
   AmbientBackdrop,
 } from "./AppComponents.jsx";
 import { MovieCard } from "./MovieCards.jsx";
-import { API_KEY, BASE_URL } from "../api/tmdb";
+import { tmdbFetch } from "../api/tmdb";
 import { useUserData } from "../UserDataContext";
 import { MovieCardSkeleton } from "../HeroAndMovieCardSkeletons/MovieCardSkeleton.jsx";
 import { useSmoothScroll } from "./SmoothScrollProvider.jsx";
@@ -25,6 +25,19 @@ const ROW_ENDPOINTS = {
   matureAnime: "/discover/tv?with_genres=16&sort_by=popularity.desc&certification_country=US&certification=TV-MA&page=",
   actionMovies: "/discover/tv?with_genres=16,10759&with_original_language=ja&page=",
   curated: "curated",
+};
+
+const mergeUniqueMovies = (prev, next) => {
+  const seen = new Set(prev.map((m) => `${m.id}-${m.media_type || (m.title ? "movie" : "tv")}`));
+  const additions = [];
+  for (const item of next) {
+    const key = `${item.id}-${item.media_type || (item.title ? "movie" : "tv")}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      additions.push(item);
+    }
+  }
+  return [...prev, ...additions];
 };
 
 const HomeView = ({
@@ -70,47 +83,59 @@ const HomeView = ({
     return validCurated.length > 0 ? validCurated : trending || [];
   }, [curatedNew, trending]);
 
+  const seedMap = useMemo(
+    () => ({
+      trending,
+      tv,
+      romance,
+      animeMovies,
+      topRated,
+      actionMovies,
+      matureAnime,
+      curated: curatedNew,
+    }),
+    [trending, tv, romance, animeMovies, topRated, actionMovies, matureAnime, curatedNew]
+  );
+
   const fetchCategoryData = useCallback(
-    async (viewId, genreId, mediaType, page) => {
+    async (viewId, genreId, mediaType, page, signal) => {
       let results = [];
       let totalPages = 1;
 
       try {
         if (genreId) {
           const media = mediaType === "movie" ? "movie" : "tv";
-          const res = await fetch(
-            `${BASE_URL}/discover/${media}?with_genres=${genreId}&with_original_language=ja&sort_by=popularity.desc&page=${page}&api_key=${API_KEY}&include_adult=true`
+          const data = await tmdbFetch(
+            `/discover/${media}?with_genres=${genreId}&with_original_language=ja&sort_by=popularity.desc&page=${page}`,
+            { signal }
           );
-          const data = await res.json();
-          results = (data.results || []).map((item) => ({ ...item, media_type: media }));
-          totalPages = data.total_pages || 1;
+          results = (data?.results || []).map((item) => ({ ...item, media_type: media }));
+          totalPages = data?.total_pages || 1;
         } else if (viewId === "curated") {
           results = curatedNew;
           totalPages = 1;
         } else if (viewId === "romance") {
-          const [tvRes, movieRes] = await Promise.all([
-            fetch(
-              `${BASE_URL}/discover/tv?with_genres=16,10749&with_original_language=ja&page=${page}&api_key=${API_KEY}&include_adult=true`
-            ),
-            fetch(
-              `${BASE_URL}/discover/movie?with_genres=16,10749&with_original_language=ja&page=${page}&api_key=${API_KEY}&include_adult=true`
-            ),
+          const [tvData, movieData] = await Promise.all([
+            tmdbFetch(`/discover/tv?with_genres=16,10749&with_original_language=ja&page=${page}`, {
+              signal,
+            }),
+            tmdbFetch(`/discover/movie?with_genres=16,10749&with_original_language=ja&page=${page}`, {
+              signal,
+            }),
           ]);
-          const [tvData, movieData] = await Promise.all([tvRes.json(), movieRes.json()]);
-          results = [...(tvData.results || []), ...(movieData.results || [])].sort(
+          results = [...(tvData?.results || []), ...(movieData?.results || [])].sort(
             (a, b) => b.popularity - a.popularity
           );
-          totalPages = Math.max(tvData.total_pages || 1, movieData.total_pages || 1);
+          totalPages = Math.max(tvData?.total_pages || 1, movieData?.total_pages || 1);
         } else if (ROW_ENDPOINTS[viewId]) {
-          const res = await fetch(
-            `${BASE_URL}${ROW_ENDPOINTS[viewId]}${page}&api_key=${API_KEY}&include_adult=true`
-          );
-          const data = await res.json();
-          results = data.results || [];
-          totalPages = data.total_pages || 1;
+          const data = await tmdbFetch(`${ROW_ENDPOINTS[viewId]}${page}`, { signal });
+          results = data?.results || [];
+          totalPages = data?.total_pages || 1;
         }
       } catch (err) {
-        console.error(err);
+        if (err?.name !== "AbortError") {
+          console.error(err);
+        }
       }
       return { results, totalPages };
     },
@@ -124,17 +149,30 @@ const HomeView = ({
       return;
     }
 
-    let cancelled = false;
-    const initLoad = async () => {
+    const controller = new AbortController();
+    const seeded = !urlGenreId && urlViewId ? seedMap[urlViewId] : null;
+    const hasSeed = Array.isArray(seeded) && seeded.length > 0;
+
+    if (hasSeed) {
+      setSelectedRowResults(seeded);
+      setIsRowLoading(false);
+    } else {
+      setSelectedRowResults([]);
       setIsRowLoading(true);
+    }
+
+    const initLoad = async () => {
       const { results, totalPages } = await fetchCategoryData(
         urlViewId,
         urlGenreId,
         urlMedia,
-        1
+        1,
+        controller.signal
       );
-      if (!cancelled) {
-        setSelectedRowResults(results);
+      if (!controller.signal.aborted) {
+        if (results.length > 0 || !hasSeed) {
+          setSelectedRowResults(results);
+        }
         setRowLoadMoreData({
           id: activeKey,
           page: 1,
@@ -146,9 +184,9 @@ const HomeView = ({
 
     initLoad();
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [activeKey, urlViewId, urlGenreId, urlMedia, fetchCategoryData]);
+  }, [activeKey, urlViewId, urlGenreId, urlMedia, fetchCategoryData, seedMap]);
 
   useEffect(() => {
     const handleSearchShortcut = (e) => {
@@ -162,15 +200,23 @@ const HomeView = ({
     return () => window.removeEventListener("keydown", handleSearchShortcut);
   }, [navigate]);
 
-  const handleLoadMoreRow = async () => {
+  const handleLoadMoreRow = useCallback(async () => {
     if (isRowLoading || rowLoadMoreData.page >= rowLoadMoreData.total_pages) return;
     setIsRowLoading(true);
     const nextPage = rowLoadMoreData.page + 1;
     const { results } = await fetchCategoryData(urlViewId, urlGenreId, urlMedia, nextPage);
-    setSelectedRowResults((prev) => [...prev, ...results]);
+    setSelectedRowResults((prev) => mergeUniqueMovies(prev, results));
     setRowLoadMoreData((prev) => ({ ...prev, page: nextPage }));
     setIsRowLoading(false);
-  };
+  }, [
+    isRowLoading,
+    rowLoadMoreData.page,
+    rowLoadMoreData.total_pages,
+    fetchCategoryData,
+    urlViewId,
+    urlGenreId,
+    urlMedia,
+  ]);
 
   const handleBack = () => {
     scrollToTop();
@@ -190,20 +236,33 @@ const HomeView = ({
     return urlViewId || "Browse";
   };
 
-  const rows = [
-    { title: "Trending Anime", movies: trending, loading: isInitialLoading },
-    { title: "Hand-Picked for You", movies: curatedNew, loading: isInitialLoading },
-    { title: "Top Rated Anime", movies: topRated, loading: isInitialLoading },
-    { title: "Popular Anime Series", movies: tv, loading: isInitialLoading },
-    { title: "Romance Anime", movies: romance, loading: isInitialLoading },
-    { title: "Anime Movies", movies: animeMovies, loading: isInitialLoading },
-    { title: "Action Anime", movies: actionMovies, loading: isInitialLoading },
-    { title: "18+ Mature Anime", movies: matureAnime, loading: isInitialLoading },
-  ];
+  const rows = useMemo(
+    () => [
+      { title: "Trending Anime", movies: trending, loading: isInitialLoading },
+      { title: "Hand-Picked for You", movies: curatedNew, loading: isInitialLoading },
+      { title: "Top Rated Anime", movies: topRated, loading: isInitialLoading },
+      { title: "Popular Anime Series", movies: tv, loading: isInitialLoading },
+      { title: "Romance Anime", movies: romance, loading: isInitialLoading },
+      { title: "Anime Movies", movies: animeMovies, loading: isInitialLoading },
+      { title: "Action Anime", movies: actionMovies, loading: isInitialLoading },
+      { title: "18+ Mature Anime", movies: matureAnime, loading: isInitialLoading },
+    ],
+    [
+      trending,
+      curatedNew,
+      topRated,
+      tv,
+      romance,
+      animeMovies,
+      actionMovies,
+      matureAnime,
+      isInitialLoading,
+    ]
+  );
 
   return (
-    <div className="min-h-screen text-white relative flex flex-col animate-fade-in bg-[#050507] overflow-x-hidden">
-      <AmbientBackdrop />
+    <div className="min-h-screen text-white relative flex flex-col animate-fade-in bg-[#050507] overflow-x-clip">
+      {/* <AmbientBackdrop /> */}
 
       <TopNavBar
         isBlurEnabled={isBlurEnabled}

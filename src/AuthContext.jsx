@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from "react";
+import React, { createContext, useContext, useEffect, useState, useMemo } from "react";
 import { auth } from "./firebase";
 import {
   onAuthStateChanged,
@@ -24,27 +24,19 @@ export const AuthProvider = ({ children }) => {
     return unsubscribe;
   }, []);
 
-  const signup = (email, password) =>
-    createUserWithEmailAndPassword(auth, email, password);
-
-  const login = (email, password) =>
-    signInWithEmailAndPassword(auth, email, password);
-
-  const logout = () => signOut(auth);
-
-  const resetPassword = (email) => sendPasswordResetEmail(auth, email);
-
-  const value = {
-    currentUser,
-    signup,
-    login,
-    logout,
-    resetPassword,
-  };
-
-  return (
-    <AuthContext.Provider value={value}>
-      {!loading && children}
-    </AuthContext.Provider>
+  const value = useMemo(
+    () => ({
+      currentUser,
+      loading,
+      signup: (email, password) =>
+        createUserWithEmailAndPassword(auth, email, password),
+      login: (email, password) =>
+        signInWithEmailAndPassword(auth, email, password),
+      logout: () => signOut(auth),
+      resetPassword: (email) => sendPasswordResetEmail(auth, email),
+    }),
+    [currentUser, loading]
   );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };
